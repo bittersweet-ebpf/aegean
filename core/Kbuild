@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := aegean.o
+
+aegean-y := \
+	main.o \
+	slot.o \
+	mem.o \
+	hook/dgram.o \
+	hook/stream.o
+
+ccflags-y := -I$(src)/../include -I$(src) -Wall -Wextra -Wno-unused-parameter
