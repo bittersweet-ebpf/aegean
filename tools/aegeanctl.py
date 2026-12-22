@@ -150,6 +150,9 @@ HOOK_TYPE_NAMES = {
     12: "PERF",
     13: "UPROBE",
     14: "FMOD_RET",
+    15: "CGRP_SKB",
+    16: "CGRP_SOCK",
+    17: "SEC_FS",
 }
 
 

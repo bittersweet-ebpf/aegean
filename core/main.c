@@ -86,6 +86,10 @@ static int __init aegean_init(void)
 	if (err)
 		goto err_klp;
 
+	err = aegean_sec_init();
+	if (err)
+		goto err_sec;
+
 	err = aegean_iter_init();
 	if (err)
 		goto err_iter;
@@ -105,6 +109,8 @@ static int __init aegean_init(void)
 err_ctl:
 	aegean_iter_exit();
 err_iter:
+	aegean_sec_exit();
+err_sec:
 	aegean_klp_exit();
 err_klp:
 	aegean_trace_exit();
@@ -138,6 +144,7 @@ static void __exit aegean_exit(void)
 	debugfs_remove(aegean_dbg_dir);
 	aegean_ctl_exit();
 	aegean_iter_exit();
+	aegean_sec_exit();
 	aegean_klp_exit();
 	aegean_trace_exit();
 	aegean_net_pkt_exit();

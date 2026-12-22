@@ -25,14 +25,19 @@ STREAM_PORT = 19999
 
 
 def run(cmd, check=True, capture=True):
-    return subprocess.run(
-        cmd,
-        shell=isinstance(cmd, str),
-        check=check,
-        universal_newlines=True,
-        stdout=subprocess.PIPE if capture else None,
-        stderr=subprocess.STDOUT if capture else None,
-    )
+    try:
+        return subprocess.run(
+            cmd,
+            shell=isinstance(cmd, str),
+            check=check,
+            universal_newlines=True,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.STDOUT if capture else None,
+        )
+    except subprocess.CalledProcessError as e:
+        if e.output:
+            print(f"--- FAILED CMD OUTPUT ({cmd}) ---\n{e.output}\n--- END ---")
+        raise
 
 
 def dmesg_tail():
@@ -590,6 +595,136 @@ def run_phase3_userspace_tests():
         os.close(ctl_fd)
 
 
+def run_phase4_userspace_tests():
+    ctl_fd = os.open(ctl.DEV_PATH, os.O_RDWR)
+    cgrp_dir = "/sys/fs/cgroup/aegean_p4_test"
+    cgrp_sub = "/sys/fs/cgroup/aegean_p4_test/sub"
+    ns_name = "aegean_p4_ns"
+    secret_path = "/tmp/aegean_p4_secret"
+    try:
+        with open(secret_path, "w", encoding="utf-8") as f:
+            f.write("TOP_SECRET\n")
+
+        if os.path.isdir(cgrp_sub):
+            os.rmdir(cgrp_sub)
+        if os.path.isdir(cgrp_dir):
+            os.rmdir(cgrp_dir)
+        os.mkdir(cgrp_dir)
+        os.mkdir(cgrp_sub)
+        cgrp_id = os.stat(cgrp_dir).st_ino
+
+        run(f"ip netns del {ns_name} 2>/dev/null || true")
+        run(f"ip netns add {ns_name}")
+        run(f"ip netns exec {ns_name} ip link set lo up")
+
+        ares = ctl_call(ctl_fd, "selftest_p4_ctl",
+                        f"ATTACH:{cgrp_id}:{secret_path}".encode())
+        assert ares == "p4_attached", ares
+
+        # Host process (outside cgroup) must remain completely unaffected!
+        with open("/dev/null", "r") as f:
+            assert f.read() == ""
+        with open(secret_path, "r") as f:
+            assert f.read().strip() == "TOP_SECRET"
+        ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ts.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)
+        ts.close()
+
+        # Run container probe inside child cgroup (verifies SUBTREE match!) + netns
+        drop_port = DGRAM_PORT + 11
+        orig_port = DGRAM_PORT + 12
+        redir_port = DGRAM_PORT + 13
+        container_py = (
+            "import errno, os, socket, threading\n"
+            # 1. CGRP_SKB EGRESS drop on drop_port
+            f"us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); us.bind(('127.0.0.1', {drop_port})); us.settimeout(0.2)\n"
+            f"uc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+            f"try:\n"
+            f"    uc.sendto(b'DROP', ('127.0.0.1', {drop_port}))\n"
+            f"except PermissionError:\n"
+            f"    pass\n"
+            "got_drop = False\n"
+            "try:\n"
+            "    us.recvfrom(64)\n"
+            "except socket.timeout:\n"
+            "    got_drop = True\n"
+            "assert got_drop, 'CGRP_SKB failed to block egress UDP'\n"
+            "uc.close(); us.close()\n"
+            # 2. CGRP_SOCK CONNECT port rewrite (orig_port -> redir_port)
+            f"srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            f"srv.bind(('127.0.0.1', {redir_port})); srv.listen(4)\n"
+            "def _accept():\n"
+            "    c, _ = srv.accept(); c.sendall(b'HIJACKED_OK\\n'); c.close()\n"
+            "th = threading.Thread(target=_accept, daemon=True); th.start()\n"
+            f"cli = socket.create_connection(('127.0.0.1', {orig_port}), timeout=2.0)\n"
+            "assert cli.recv(64) == b'HIJACKED_OK\\n', 'CGRP_SOCK connect rewrite failed'\n"
+            "cli.close(); th.join(timeout=2); srv.close()\n"
+            # 3. CGRP_SOCK SETSOCKOPT EPERM
+            "sopt = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "opt_denied = False\n"
+            "try:\n"
+            "    sopt.setsockopt(socket.IPPROTO_TCP, socket.TCP_QUICKACK, 1)\n"
+            "except PermissionError:\n"
+            "    opt_denied = True\n"
+            "sopt.close()\n"
+            "assert opt_denied, 'CGRP_SOCK setsockopt EPERM failed'\n"
+            # 4. SEC_FS EPERM on /dev/null, secret_path, and /proc/sys/kernel/hostname
+            f"for target in ('/dev/null', {secret_path!r}, '/proc/sys/kernel/hostname'):\n"
+            "    denied = False\n"
+            "    try:\n"
+            "        open(target, 'r').close()\n"
+            "    except PermissionError:\n"
+            "        denied = True\n"
+            "    assert denied, f'SEC_FS failed to deny {target}'\n"
+            "print('CONTAINER_OK')\n"
+        )
+        cgrp_procs = os.path.join(cgrp_sub, "cgroup.procs")
+        cout = run([
+            "bash", "-c",
+            'echo $$ > "$1" && exec ip netns exec "$2" "$3" -c "$4"',
+            "_", cgrp_procs, ns_name, sys.executable, container_py,
+        ]).stdout.strip()
+        assert cout == "CONTAINER_OK", f"container test failed: {cout!r}"
+
+        # 5. Bind FD link to /dev/null SEC_FS slot, kill -9 controller -> verify auto-recovery!
+        link_proc = subprocess.Popen(
+            [sys.executable, CTL_CLI, "link", "selftest_p4_sec_dev"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            universal_newlines=True,
+        )
+        rline = link_proc.stdout.readline().strip()
+        assert rline.startswith("LINK_READY"), f"p4 link failed: {rline}"
+        os.kill(link_proc.pid, signal.SIGKILL)
+        link_proc.wait(timeout=3)
+
+        recover_py = "open('/dev/null', 'r').close(); print('RECOVERED_OK')\n"
+        rout = run([
+            "bash", "-c",
+            'echo $$ > "$1" && exec ip netns exec "$2" "$3" -c "$4"',
+            "_", cgrp_procs, ns_name, sys.executable, recover_py,
+        ]).stdout.strip()
+        assert rout == "RECOVERED_OK", f"auto-recovery after kill -9 failed: {rout!r}"
+
+        st = ctl_call(ctl_fd, "selftest_p4_ctl", b"STATS")
+        m = re.match(r"skb_drops=(\d+) conn_rw=(\d+) opt_denies=(\d+) fs_denies=(\d+)", st)
+        assert m, f"bad phase4 stats: {st}"
+        skb_d, conn_rw, opt_d, fs_d = map(int, m.groups())
+        assert skb_d >= 1 and conn_rw >= 1 and opt_d >= 1 and fs_d >= 3, st
+        print(f"      OK: cgroup v2 + netns container isolation & kill -9 auto-recovery passed ({st})")
+    finally:
+        run(f"ip netns del {ns_name} 2>/dev/null || true", check=False)
+        for d in (cgrp_sub, cgrp_dir):
+            if os.path.isdir(d):
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    pass
+        if os.path.exists(secret_path):
+            os.remove(secret_path)
+        os.close(ctl_fd)
+
+
 def main():
     if os.geteuid() != 0:
         os.execvp("sudo", ["sudo", sys.executable] + sys.argv)
@@ -601,17 +736,17 @@ def main():
         rmmod_if_loaded("aegean")
         run("dmesg -C", check=False)
 
-        print("[1/11] Loading aegean.ko ...")
+        print("[1/12] Loading aegean.ko ...")
         run(f"insmod {CORE_KO}")
         assert lsmod_has("aegean")
         status = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "SOCK_DGRAM + SOCK_STREAM" in status, status
 
-        print("[2/11] Starting dummy UDP/TCP servers bound before plugin load ...")
+        print("[2/12] Starting dummy UDP/TCP servers bound before plugin load ...")
         udp_srv = DummyUDPServer(DGRAM_PORT)
         tcp_srv = DummyTCPServer(STREAM_PORT)
 
-        print("[3/11] Loading selftest.ko (v1) ...")
+        print("[3/12] Loading selftest.ko (v1) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
 
         print("      Testing SOCK_DGRAM PASS / REPLY / DROP / 1-to-N emit ...")
@@ -667,7 +802,7 @@ def main():
         assert recv_exact_lines(c, 1) == ["FAST_OK"]
         print("      OK: stream verdicts and pipelining passed")
 
-        print("[4/11] Unloading selftest while UDP socket and TCP connection stay open ...")
+        print("[4/12] Unloading selftest while UDP socket and TCP connection stay open ...")
         run("rmmod selftest")
         assert udp_exchange(b"PING") == b"SLOW:PING"
         c.sendall(b"AFTER_UNLOAD\n")
@@ -678,7 +813,7 @@ def main():
         dbg = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "selftest_state" in dbg, f"persistent mem missing:\n{dbg}"
 
-        print("[5/11] Reloading selftest (mem reuse + hot-swap + stress) ...")
+        print("[5/12] Reloading selftest (mem reuse + hot-swap + stress) ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_hotswap=1 stress_iters=100 destroy_mem_on_exit=1"
@@ -715,7 +850,7 @@ def main():
             f"unexpected stream counters: tx={stream_tx} v2={stream_v2}"
         )
 
-        print("[6/11] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
+        print("[6/12] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
         late = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         late.bind(("127.0.0.1", DGRAM_PORT + 10))
@@ -728,7 +863,7 @@ def main():
         print("      OK: late UDP bind intercepted")
         run("rmmod selftest")
 
-        print("[7/11] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
+        print("[7/12] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_phase0=1 destroy_mem_on_exit=1"
@@ -759,7 +894,7 @@ def main():
         assert "phase0 async+excl passed" in p0_log, f"phase0 async+excl check missing:\n{p0_log}"
         print("      OK: multi-policy chains, scope filter, EXCL, and timer/wq drain passed")
 
-        print("[8/11] Testing Phase 1: mem mmap, slab, bidirectional ringbuf, obj_storage, iter & kill -9 FD link ...")
+        print("[8/12] Testing Phase 1: mem mmap, slab, bidirectional ringbuf, obj_storage, iter & kill -9 FD link ...")
         run("rmmod selftest")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
@@ -767,7 +902,7 @@ def main():
         )
         run_phase1_userspace_tests()
 
-        print("[9/11] Testing Phase 2: net_sock (mirror/connect/ops/filter/reuseport) & net_pkt (L2/L3/LWT/netns) ...")
+        print("[9/12] Testing Phase 2: net_sock (mirror/connect/ops/filter/reuseport) & net_pkt (L2/L3/LWT/netns) ...")
         run("rmmod selftest")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
@@ -775,7 +910,7 @@ def main():
         )
         run_phase2_userspace_tests(tcp_srv)
 
-        print("[10/11] Testing Phase 3: tracepoint, multi-ftrace, kprobe/kretprobe, perf->ringbuf, uprobe, utrace & fmod_ret ...")
+        print("[10/12] Testing Phase 3: tracepoint, multi-ftrace, kprobe/kretprobe, perf->ringbuf, uprobe, utrace & fmod_ret ...")
         run("rmmod selftest")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
@@ -783,7 +918,15 @@ def main():
         )
         run_phase3_userspace_tests()
 
-        print("[11/11] Unloading aegean.ko and checking dmesg ...")
+        print("[11/12] Testing Phase 4: cgroup v2 + netns container (CGRP_SKB/SOCK/SOCKOPT + SEC_FS -EPERM + kill -9 recovery) ...")
+        run("rmmod selftest")
+        run(
+            f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
+            f"test_phase4=1 destroy_mem_on_exit=1"
+        )
+        run_phase4_userspace_tests()
+
+        print("[12/12] Unloading aegean.ko and checking dmesg ...")
         run("rmmod selftest")
         status_after = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "active_timers=0" in status_after and "active_works=0" in status_after, (

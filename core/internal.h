@@ -91,6 +91,15 @@ struct aegean_active_cb {
 		struct {
 			aegean_fmod_fn on_call;
 		} fmod_ret;
+		struct {
+			aegean_cgrp_skb_fn on_skb;
+		} cgrp_skb;
+		struct {
+			aegean_cgrp_sock_fn on_op;
+		} cgrp_sock;
+		struct {
+			aegean_sec_fs_fn on_perm;
+		} sec_fs;
 	};
 };
 
@@ -139,6 +148,10 @@ struct aegean_slot {
 	u64                           perf_config;
 	u64                           perf_period;
 	int                           perf_cpu;
+	u64                           target_cgrp_id;
+	u32                           target_flags;
+	u32                           target_mask;
+	bool                          target_watch_sb;
 	struct list_head              entries;		/* Sorted active entries (slot_mutex) */
 	u32                           entry_count;
 	struct aegean_cb_chain __rcu *chain;		/* RCU hot-path snapshot */
@@ -322,5 +335,8 @@ void aegean_trace_exit(void);
 
 int  aegean_klp_init(void);
 void aegean_klp_exit(void);
+
+int  aegean_sec_init(void);
+void aegean_sec_exit(void);
 
 #endif /* _AEGEAN_INTERNAL_H_ */

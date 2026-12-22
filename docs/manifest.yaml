@@ -1,4 +1,4 @@
-version: 5
+version: 6
 mechanism_layer: aegean
 header_root: include/aegean.h
 uapi_header: include/aegean_uapi.h
@@ -128,3 +128,13 @@ modules:
     reference: tests/selftest.c
     replaces_ebpf: [TRACING (fmod_ret)]
     safety_denylist: true
+
+  - name: container_sec
+    hook_types: [AEGEAN_HOOK_CGRP_SKB, AEGEAN_HOOK_CGRP_SOCK, AEGEAN_HOOK_SEC_FS]
+    api_helper: aegean_audit_log
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/container_sec.md
+    reference: tests/selftest.c
+    replaces_ebpf: [CGROUP_SKB, CGROUP_SOCK, CGROUP_SOCK_ADDR, CGROUP_SOCKOPT, CGROUP_DEVICE, CGROUP_SYSCTL, LSM (Track-1 FS/Audit)]
+    subtree_matching: true

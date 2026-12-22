@@ -319,6 +319,93 @@ typedef void (*aegean_fmod_fn)(struct aegean_fmod_ctx *ctx, void *priv);
 /* Safe wrapper around klp_enable_patch() with denylist verification (process ctx) */
 int aegean_klp_enable(struct klp_patch *patch);
 
+/* ==================== 4c. Container Cgroup & Security hooks ==================== */
+
+/* Cgroup SKB direction */
+#define AEGEAN_CGRP_SKB_INGRESS		1U	/* NF_INET_LOCAL_IN */
+#define AEGEAN_CGRP_SKB_EGRESS		2U	/* NF_INET_LOCAL_OUT */
+
+/* Match target cgroup_id AND all descendant cgroups when set */
+#define AEGEAN_CGRP_F_SUBTREE		0x01U
+
+struct aegean_cgrp_skb_ctx {
+	struct sk_buff *skb;
+	u64             cgroup_id;
+	u32             netns_inum;
+	u8              pf;		/* NFPROTO_IPV4 or NFPROTO_IPV6 */
+	u8              direction;	/* AEGEAN_CGRP_SKB_INGRESS / EGRESS */
+	u8              l4_proto;
+	__be32          saddr;		/* IPv4 src (network byte order) */
+	__be32          daddr;		/* IPv4 dst (network byte order) */
+	__be16          sport;		/* L4 src port (network byte order) */
+	__be16          dport;		/* L4 dst port (network byte order) */
+};
+
+typedef enum aegean_pkt_act (*aegean_cgrp_skb_fn)(
+	struct aegean_cgrp_skb_ctx *ctx, void *priv);
+
+/* Cgroup socket / sock_addr / sockopt operations */
+enum aegean_cgrp_sock_op {
+	AEGEAN_CGRP_SOCK_CREATE = 1,	/* tcp/udp init (return -errno to block) */
+	AEGEAN_CGRP_SOCK_RELEASE,	/* tcp/udp destroy (observer) */
+	AEGEAN_CGRP_SOCK_CONNECT,	/* connect(): rewrite daddr/dport or return -errno */
+	AEGEAN_CGRP_SOCK_SETSOCKOPT,	/* setsockopt(): inspect/modify/handle or -errno */
+	AEGEAN_CGRP_SOCK_GETSOCKOPT,	/* getsockopt(): inspect or return -errno */
+};
+
+/* Bitmask selecting which operations a CGRP_SOCK slot intercepts (0 = all) */
+#define AEGEAN_CGRP_SOCK_M_CREATE	(1U << AEGEAN_CGRP_SOCK_CREATE)
+#define AEGEAN_CGRP_SOCK_M_RELEASE	(1U << AEGEAN_CGRP_SOCK_RELEASE)
+#define AEGEAN_CGRP_SOCK_M_CONNECT	(1U << AEGEAN_CGRP_SOCK_CONNECT)
+#define AEGEAN_CGRP_SOCK_M_SETSOCKOPT	(1U << AEGEAN_CGRP_SOCK_SETSOCKOPT)
+#define AEGEAN_CGRP_SOCK_M_GETSOCKOPT	(1U << AEGEAN_CGRP_SOCK_GETSOCKOPT)
+
+struct aegean_cgrp_sock_ctx {
+	struct sock              *sk;
+	enum aegean_cgrp_sock_op  op;
+	u8                        protocol;	/* IPPROTO_TCP or IPPROTO_UDP */
+	u64                       cgroup_id;
+	u32                       netns_inum;
+	/* CONNECT: mutable IPv4 destination (network byte order) */
+	__be32                    daddr;
+	__be16                    dport;
+	bool                      addr_modified;
+	/* SETSOCKOPT / GETSOCKOPT */
+	int                       level;
+	int                       optname;
+	void                     *optval;	/* Kernel copy (<= 512B) for setsockopt */
+	unsigned int              optlen;
+	bool                      opt_modified;	/* Set true if optval was rewritten */
+	bool                      handled;	/* Set true to skip kernel setsockopt */
+};
+
+/* Return 0 to allow, or negative -errno (e.g. -EPERM) to block. */
+typedef int (*aegean_cgrp_sock_fn)(struct aegean_cgrp_sock_ctx *ctx, void *priv);
+
+/* fsnotify-backed synchronous VFS / device / sysctl / exec permission hook */
+#define AEGEAN_FS_OPEN_PERM		0x01U	/* FS_OPEN_PERM (open file/dev/sysctl) */
+#define AEGEAN_FS_ACCESS_PERM		0x02U	/* FS_ACCESS_PERM (read file/sysctl) */
+#define AEGEAN_FS_EXEC_PERM		0x04U	/* FS_OPEN_EXEC_PERM (execve binary) */
+
+struct aegean_sec_fs_ctx {
+	const char *path;		/* Resolved full path (may be "" if unavailable) */
+	u32         event_mask;		/* AEGEAN_FS_* bit that triggered */
+	u32         i_mode;		/* inode->i_mode (S_ISCHR/S_ISBLK/S_ISREG...) */
+	u32         dev_major;		/* MAJOR(inode->i_rdev) for char/block devs */
+	u32         dev_minor;		/* MINOR(inode->i_rdev) for char/block devs */
+	u32         uid;
+	u32         pid;
+	u64         cgroup_id;
+	u32         netns_inum;
+};
+
+/* Return 0 to allow, or -EPERM / -errno to synchronously deny VFS operation. */
+typedef int (*aegean_sec_fs_fn)(struct aegean_sec_fs_ctx *ctx, void *priv);
+
+/* Emit a structured kernel audit record via audit_log_start/format/end. */
+__printf(2, 3)
+void aegean_audit_log(const char *tag, const char *fmt, ...);
+
 /* ==================== 5. Scope, registration & chains ==================== */
 
 #define AEGEAN_SCOPE_F_NETNS	0x01U	/* Match target netns inode (net->ns.inum) */
@@ -354,6 +441,9 @@ enum aegean_hook_type {
 	AEGEAN_HOOK_PERF,
 	AEGEAN_HOOK_UPROBE,
 	AEGEAN_HOOK_FMOD_RET,
+	AEGEAN_HOOK_CGRP_SKB,
+	AEGEAN_HOOK_CGRP_SOCK,
+	AEGEAN_HOOK_SEC_FS,
 	AEGEAN_HOOK_TYPE_MAX,
 };
 
@@ -440,6 +530,26 @@ struct aegean_hook_desc {
 			const char    *symbol;		/* Target ftrace-able kernel symbol */
 			aegean_fmod_fn on_call;
 		} fmod_ret;
+		struct {
+			u64                cgroup_id;	/* 0 = all cgroups */
+			u8                 direction;	/* AEGEAN_CGRP_SKB_INGRESS / EGRESS */
+			u32                cgrp_flags;	/* AEGEAN_CGRP_F_SUBTREE */
+			aegean_cgrp_skb_fn on_skb;
+		} cgrp_skb;
+		struct {
+			u64                 cgroup_id;	/* 0 = all cgroups */
+			u32                 op_mask;	/* AEGEAN_CGRP_SOCK_M_* (0 = all) */
+			u32                 cgrp_flags;	/* AEGEAN_CGRP_F_SUBTREE */
+			aegean_cgrp_sock_fn on_op;
+		} cgrp_sock;
+		struct {
+			const char      *path;		/* Target file/dev/dir mount path */
+			u32              mask;		/* AEGEAN_FS_*_PERM bitmask */
+			bool             watch_sb;	/* false=inode, true=whole superblock */
+			u64              cgroup_id;	/* 0 = all cgroups */
+			u32              cgrp_flags;	/* AEGEAN_CGRP_F_SUBTREE */
+			aegean_sec_fs_fn on_perm;
+		} sec_fs;
 	};
 };
 

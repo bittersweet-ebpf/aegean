@@ -17,6 +17,7 @@ aegean-y := \
 	hook/sock_ext.o \
 	hook/net_pkt.o \
 	hook/trace.o \
-	hook/klp.o
+	hook/klp.o \
+	hook/container_sec.o
 
 ccflags-y := -I$(src)/../include -I$(src) -Wall -Wextra -Wno-unused-parameter

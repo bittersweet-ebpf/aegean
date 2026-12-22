@@ -21,6 +21,7 @@
 | L2/L3 报文改包/校验和/克隆扇出、`DEVMAP`/`CPUMAP` 转发、流解析、轻量级隧道与 L2 `rx_handler` | `SCHED_CLS`/`ACT`、`NETFILTER`、`LWT_*`、`FLOW_DISSECTOR`、`DEVMAP`/`CPUMAP` | **`net_pkt`** (`PKT` / `LWT` / `RX_HANDLER`) | `include/aegean.h` | [modules/net_pkt.md](modules/net_pkt.md) | `tests/selftest.c` |
 | 通用静态 tracepoint、单/多函数 ftrace、kprobe/kretprobe、PMU 性能剖析、uprobe/uretprobe 与零拷贝用户态跳板 | `TRACEPOINT`、`RAW_TRACEPOINT(_WRITABLE)`、`TRACING(_MULTI)`、`KPROBE`、`PERF_EVENT`、`UPROBE` | **`trace`** (`TRACEPOINT` / `FTRACE` / `KPROBE` / `PERF` / `UPROBE`) | `include/aegean.h`, `tools/aegean_utrace.h` | [modules/trace.md](modules/trace.md) | `tests/selftest.c` |
 | 高风险隔离函数短路与返回值覆盖（可动态热卸载）+ 安全校验版内核活补丁封装 | `fmod_ret`（突破白名单限制） | **`fmod_ret` & `klp`** (`AEGEAN_HOOK_FMOD_RET` + `aegean_klp_enable`) | `include/aegean.h` | [modules/fmod_ret.md](modules/fmod_ret.md) | `tests/selftest.c` |
+| 容器 `cgroup v2` 网络/连接地址改写/`setsockopt` 拦截、设备/sysctl/文件同步 `-EPERM` 阻断与 Audit 审计 | `CGROUP_SKB`、`CGROUP_SOCK`、`CGROUP_SOCK_ADDR`、`CGROUP_SOCKOPT`、`CGROUP_DEVICE`、`CGROUP_SYSCTL`、Track-1 `LSM` | **`container_sec`** (`CGRP_SKB` / `CGRP_SOCK` / `SEC_FS` + `aegean_audit_log`) | `include/aegean.h` | [modules/container_sec.md](modules/container_sec.md) | `tests/selftest.c` |
 
 > 机器可读清单见 [manifest.yaml](manifest.yaml)。
 
@@ -63,4 +64,4 @@ make -C /path/to/aegean selftest
 ## 4. 明确不支持的边界（避免误用）
 
 - **不支持修改内核源码或使用任何 eBPF 接口**（如 `ndo_bpf` 驱动 pre-`skb` XDP、`LWTUNNEL_ENCAP_BPF`、`bpf_map`、`sched_ext`、官方全量 `security_add_hooks` LSM 等）。
-- **尚未实现的后续阶段模块**：容器 `cgroup`/`fsnotify` 安全层（Phase 4）、主线子系统 `struct_ops` 与 `uring_cmd`/`page_fault` 超集（Phase 5）尚未合入本仓库，开发前请以本索引与 `include/aegean.h` 为准。
+- **尚未实现的后续阶段模块**：主线子系统 `struct_ops` 与 `uring_cmd`/`page_fault` 超集（Phase 5）尚未合入本仓库，开发前请以本索引与 `include/aegean.h` 为准。

@@ -26,6 +26,7 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/tcp.h>
 #include <linux/udp.h>
 #include <net/lwtunnel.h>
 
@@ -66,6 +67,10 @@ MODULE_PARM_DESC(test_phase2, "If non-zero, enable Phase 2 net_sock & net_pkt te
 static int test_phase3;
 module_param(test_phase3, int, 0444);
 MODULE_PARM_DESC(test_phase3, "If non-zero, enable Phase 3 trace/perf/uprobe/fmod_ret tests");
+
+static int test_phase4;
+module_param(test_phase4, int, 0444);
+MODULE_PARM_DESC(test_phase4, "If non-zero, enable Phase 4 container cgroup & sec_fs tests");
 
 struct selftest_state {
 	u64 magic;
@@ -155,6 +160,19 @@ static atomic64_t p3_uprobe_entries = ATOMIC64_INIT(0);
 static atomic64_t p3_uprobe_rets    = ATOMIC64_INIT(0);
 static atomic64_t p3_uprobe_lastret = ATOMIC64_INIT(0);
 static atomic64_t p3_utrace_events  = ATOMIC64_INIT(0);
+
+/* Phase 4 container cgroup & security test handles */
+static struct aegean_handle     *h_p4_cgrp_skb;
+static struct aegean_handle     *h_p4_cgrp_sock;
+static struct aegean_handle     *h_p4_sec_dev;
+static struct aegean_handle     *h_p4_sec_file;
+static struct aegean_handle     *h_p4_sec_sysctl;
+static struct aegean_ctl_handle *g_p4_ctl;
+
+static atomic64_t p4_skb_drops     = ATOMIC64_INIT(0);
+static atomic64_t p4_conn_rewrites = ATOMIC64_INIT(0);
+static atomic64_t p4_opt_denies    = ATOMIC64_INIT(0);
+static atomic64_t p4_fs_denies     = ATOMIC64_INIT(0);
 
 static DEFINE_PER_CPU(char[64], st_dgram_reply);
 static DEFINE_PER_CPU(char[64], st_stream_reply);
@@ -1070,6 +1088,209 @@ err_out:
 	return err;
 }
 
+/* ==================== Phase 4 container cgroup & sec_fs ==================== */
+
+static enum aegean_pkt_act
+p4_cgrp_skb_cb(struct aegean_cgrp_skb_ctx *ctx, void *priv)
+{
+	if (ctx->l4_proto == IPPROTO_UDP &&
+	    ntohs(ctx->dport) == (u16)(dgram_port + 11)) {
+		atomic64_inc(&p4_skb_drops);
+		return AEGEAN_PKT_DROP;
+	}
+	return AEGEAN_PKT_PASS;
+}
+
+static int p4_cgrp_sock_cb(struct aegean_cgrp_sock_ctx *ctx, void *priv)
+{
+	if (ctx->op == AEGEAN_CGRP_SOCK_CONNECT &&
+	    ctx->protocol == IPPROTO_TCP &&
+	    ntohs(ctx->dport) == (u16)(dgram_port + 12)) {
+		ctx->dport         = htons((u16)(dgram_port + 13));
+		ctx->addr_modified = true;
+		atomic64_inc(&p4_conn_rewrites);
+		return 0;
+	}
+
+	if (ctx->op == AEGEAN_CGRP_SOCK_SETSOCKOPT &&
+	    ctx->level == IPPROTO_TCP && ctx->optname == TCP_QUICKACK) {
+		atomic64_inc(&p4_opt_denies);
+		return -EPERM;
+	}
+	return 0;
+}
+
+static int p4_sec_fs_cb(struct aegean_sec_fs_ctx *ctx, void *priv)
+{
+	atomic64_inc(&p4_fs_denies);
+	aegean_audit_log("p4_sec_deny", "path=%s cgrp=%llu",
+			 ctx->path ?: "", ctx->cgroup_id);
+	return -EPERM;
+}
+
+static void phase4_hooks_detach(void)
+{
+	aegean_hook_unregister(h_p4_sec_sysctl);
+	h_p4_sec_sysctl = NULL;
+	aegean_hook_unregister(h_p4_sec_file);
+	h_p4_sec_file = NULL;
+	aegean_hook_unregister(h_p4_sec_dev);
+	h_p4_sec_dev = NULL;
+	aegean_hook_unregister(h_p4_cgrp_sock);
+	h_p4_cgrp_sock = NULL;
+	aegean_hook_unregister(h_p4_cgrp_skb);
+	h_p4_cgrp_skb = NULL;
+}
+
+static int p4_ctl_fn(const void *in_buf, size_t in_len,
+		     void *out_buf, size_t *out_len, void *priv)
+{
+	char cmd[192];
+	char resp[192];
+	int n = 0;
+
+	if (!in_buf || in_len == 0)
+		return -EINVAL;
+	strscpy(cmd, in_buf, min_t(size_t, sizeof(cmd), in_len + 1));
+
+	if (strncmp(cmd, "ATTACH:", 7) == 0) {
+		unsigned long long cgrp_id = 0;
+		char secret_path[128];
+		struct aegean_hook_desc d;
+		int err;
+
+		if (sscanf(cmd + 7, "%llu:%127s", &cgrp_id, secret_path) != 2)
+			return -EINVAL;
+
+		phase4_hooks_detach();
+		atomic64_set(&p4_skb_drops, 0);
+		atomic64_set(&p4_conn_rewrites, 0);
+		atomic64_set(&p4_opt_denies, 0);
+		atomic64_set(&p4_fs_denies, 0);
+
+		memset(&d, 0, sizeof(d));
+		d.slot_name           = "selftest_p4_cgrp_skb";
+		d.type                = AEGEAN_HOOK_CGRP_SKB;
+		d.cgrp_skb.cgroup_id  = (u64)cgrp_id;
+		d.cgrp_skb.direction  = AEGEAN_CGRP_SKB_EGRESS;
+		d.cgrp_skb.cgrp_flags = AEGEAN_CGRP_F_SUBTREE;
+		d.cgrp_skb.on_skb     = p4_cgrp_skb_cb;
+		h_p4_cgrp_skb = aegean_hook_register(&d);
+		if (IS_ERR(h_p4_cgrp_skb)) {
+			err = PTR_ERR(h_p4_cgrp_skb);
+			h_p4_cgrp_skb = NULL;
+			return err;
+		}
+
+		memset(&d, 0, sizeof(d));
+		d.slot_name            = "selftest_p4_cgrp_sock";
+		d.type                 = AEGEAN_HOOK_CGRP_SOCK;
+		d.cgrp_sock.cgroup_id  = (u64)cgrp_id;
+		d.cgrp_sock.op_mask    = AEGEAN_CGRP_SOCK_M_CONNECT |
+					 AEGEAN_CGRP_SOCK_M_SETSOCKOPT;
+		d.cgrp_sock.cgrp_flags = AEGEAN_CGRP_F_SUBTREE;
+		d.cgrp_sock.on_op      = p4_cgrp_sock_cb;
+		h_p4_cgrp_sock = aegean_hook_register(&d);
+		if (IS_ERR(h_p4_cgrp_sock)) {
+			err = PTR_ERR(h_p4_cgrp_sock);
+			h_p4_cgrp_sock = NULL;
+			phase4_hooks_detach();
+			return err;
+		}
+
+		memset(&d, 0, sizeof(d));
+		d.slot_name         = "selftest_p4_sec_dev";
+		d.type              = AEGEAN_HOOK_SEC_FS;
+		d.sec_fs.path       = "/dev/null";
+		d.sec_fs.mask       = AEGEAN_FS_OPEN_PERM;
+		d.sec_fs.watch_sb   = false;
+		d.sec_fs.cgroup_id  = (u64)cgrp_id;
+		d.sec_fs.cgrp_flags = AEGEAN_CGRP_F_SUBTREE;
+		d.sec_fs.on_perm    = p4_sec_fs_cb;
+		h_p4_sec_dev = aegean_hook_register(&d);
+		if (IS_ERR(h_p4_sec_dev)) {
+			err = PTR_ERR(h_p4_sec_dev);
+			h_p4_sec_dev = NULL;
+			phase4_hooks_detach();
+			return err;
+		}
+
+		memset(&d, 0, sizeof(d));
+		d.slot_name         = "selftest_p4_sec_file";
+		d.type              = AEGEAN_HOOK_SEC_FS;
+		d.sec_fs.path       = secret_path;
+		d.sec_fs.mask       = AEGEAN_FS_OPEN_PERM;
+		d.sec_fs.watch_sb   = false;
+		d.sec_fs.cgroup_id  = (u64)cgrp_id;
+		d.sec_fs.cgrp_flags = AEGEAN_CGRP_F_SUBTREE;
+		d.sec_fs.on_perm    = p4_sec_fs_cb;
+		h_p4_sec_file = aegean_hook_register(&d);
+		if (IS_ERR(h_p4_sec_file)) {
+			err = PTR_ERR(h_p4_sec_file);
+			h_p4_sec_file = NULL;
+			phase4_hooks_detach();
+			return err;
+		}
+
+		memset(&d, 0, sizeof(d));
+		d.slot_name         = "selftest_p4_sec_sysctl";
+		d.type              = AEGEAN_HOOK_SEC_FS;
+		d.sec_fs.path       = "/proc/sys/kernel/hostname";
+		d.sec_fs.mask       = AEGEAN_FS_OPEN_PERM;
+		d.sec_fs.watch_sb   = false;
+		d.sec_fs.cgroup_id  = (u64)cgrp_id;
+		d.sec_fs.cgrp_flags = AEGEAN_CGRP_F_SUBTREE;
+		d.sec_fs.on_perm    = p4_sec_fs_cb;
+		h_p4_sec_sysctl = aegean_hook_register(&d);
+		if (IS_ERR(h_p4_sec_sysctl)) {
+			err = PTR_ERR(h_p4_sec_sysctl);
+			h_p4_sec_sysctl = NULL;
+			phase4_hooks_detach();
+			return err;
+		}
+
+		n = scnprintf(resp, sizeof(resp), "p4_attached");
+	} else if (strcmp(cmd, "STATS") == 0) {
+		n = scnprintf(resp, sizeof(resp),
+			      "skb_drops=%lld conn_rw=%lld opt_denies=%lld fs_denies=%lld",
+			      atomic64_read(&p4_skb_drops),
+			      atomic64_read(&p4_conn_rewrites),
+			      atomic64_read(&p4_opt_denies),
+			      atomic64_read(&p4_fs_denies));
+	} else {
+		return -EINVAL;
+	}
+
+	if (out_buf && *out_len > 0) {
+		size_t cp = min_t(size_t, (size_t)n, *out_len);
+
+		memcpy(out_buf, resp, cp);
+		*out_len = cp;
+	} else {
+		*out_len = 0;
+	}
+	return 0;
+}
+
+static void phase4_cleanup(void)
+{
+	aegean_ctl_unregister(g_p4_ctl);
+	g_p4_ctl = NULL;
+	phase4_hooks_detach();
+}
+
+static int run_phase4_init(void)
+{
+	g_p4_ctl = aegean_ctl_register("selftest_p4_ctl", p4_ctl_fn, NULL);
+	if (IS_ERR(g_p4_ctl)) {
+		int err = PTR_ERR(g_p4_ctl);
+
+		g_p4_ctl = NULL;
+		return err;
+	}
+	return 0;
+}
+
 /* ==================== Phase 0 async callbacks & self-check ==================== */
 
 static enum aegean_timer_act
@@ -1760,6 +1981,12 @@ static int __init selftest_init(void)
 			goto err_cleanup;
 	}
 
+	if (test_phase4) {
+		err = run_phase4_init();
+		if (err)
+			goto err_cleanup;
+	}
+
 	if (stress_iters > 0) {
 		err = run_stress_loop(stress_iters);
 		if (err)
@@ -1767,12 +1994,14 @@ static int __init selftest_init(void)
 		pr_info("stress loop passed (%d iterations)\n", stress_iters);
 	}
 
-	pr_info("loaded: reused=%d load_count=%llu dgram_port=%d stream_port=%d hotswap=%d phase0=%d phase1=%d phase2=%d phase3=%d\n",
+	pr_info("loaded: reused=%d load_count=%llu dgram_port=%d stream_port=%d hotswap=%d phase0=%d phase1=%d phase2=%d phase3=%d phase4=%d\n",
 		reused, g_state->load_count, dgram_port, stream_port,
-		test_hotswap, test_phase0, test_phase1, test_phase2, test_phase3);
+		test_hotswap, test_phase0, test_phase1, test_phase2,
+		test_phase3, test_phase4);
 	return 0;
 
 err_cleanup:
+	phase4_cleanup();
 	phase3_cleanup();
 	phase2_cleanup();
 	phase1_cleanup();
@@ -1803,6 +2032,7 @@ static void __exit selftest_exit(void)
 		atomic64_read(&g_state->stream_tx_seen),
 		atomic64_read(&g_state->stream_v2_hits));
 
+	phase4_cleanup();
 	phase3_cleanup();
 	phase2_cleanup();
 	phase1_cleanup();
