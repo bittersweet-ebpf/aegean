@@ -12,7 +12,8 @@
 - **当前不支持的范围**：
   - 仅支持 **IPv4（`AF_INET`）** 与 **`init_net`** 命名空间，跳过已设置 `encap_type != 0` 的隧道 socket（如 VXLAN/Geneve）。
   - `AEGEAN_DGRAM_REPLY` 与 `aegean_dgram_emit*()` 仅支持以太网（`ARPHRD_ETHER`）与环回设备（`ARPHRD_LOOPBACK`）。
-  - 同一 UDP 端口仅允许挂载 1 个活跃槽位（同 `slot_name` 可热替换，不同 `slot_name` 返回 `-EADDRINUSE`）。
+  - 同一 UDP 端口通过同一个 `slot_name` 支持**最多 16 个多策略优先级链**（详见 [slot.md](slot.md)）；不同 `slot_name` 绑定同一端口返回 `-EADDRINUSE`。
+  - 支持条目级 `scope` 过滤（`AEGEAN_SCOPE_F_NETNS` / `AEGEAN_SCOPE_F_CGROUP`）；返回 `AEGEAN_DGRAM_PASS` 时继续执行链中下一个策略，返回 `REPLY`/`DROP` 立即短路。
 
 ---
 

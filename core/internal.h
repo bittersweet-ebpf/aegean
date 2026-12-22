@@ -3,6 +3,7 @@
 #define _AEGEAN_INTERNAL_H_
 
 #include <linux/atomic.h>
+#include <linux/cgroup.h>
 #include <linux/completion.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -11,16 +12,34 @@
 #include <linux/rcupdate.h>
 #include <linux/refcount.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
+#include <net/net_namespace.h>
+#include <net/sock.h>
 
 #include "aegean.h"
 
 #define AEGEAN_NAME_MAX		64
 
+struct aegean_slot;
+
 struct aegean_active_cb {
+	struct list_head      node;		/* Linked in slot->entries (under slot_mutex) */
 	struct percpu_ref     ref;
 	struct completion     drained;
 	bool                  killed;
+	bool                  superseded;
+	char                  entry_name[AEGEAN_NAME_MAX];
+	s32                   priority;
+	u64                   seq;		/* Tie-breaker: registration order */
+	struct aegean_scope   scope;
 	void                 *priv;
+
+	/* Managed async items bound to this callback handle */
+	spinlock_t            async_lock;
+	bool                  async_closing;
+	struct list_head      timers;
+	struct list_head      works;
+
 	union {
 		struct {
 			aegean_dgram_rx_fn on_rx;
@@ -33,14 +52,41 @@ struct aegean_active_cb {
 	};
 };
 
+/* Immutable RCU snapshot of sorted active callbacks for lockless hot-path walk */
+struct aegean_cb_chain {
+	struct rcu_head          rcu;
+	u32                      count;
+	struct aegean_active_cb *entries[];
+};
+
+struct aegean_backend_ops {
+	enum aegean_hook_type type;
+	const char           *name;
+	int  (*validate)(const struct aegean_hook_desc *desc);
+	int  (*init_cb)(struct aegean_active_cb *cb,
+			const struct aegean_hook_desc *desc);
+	int  (*init_slot)(struct aegean_slot *slot,
+			  const struct aegean_hook_desc *desc);
+	bool (*target_matches)(const struct aegean_slot *slot,
+			       const struct aegean_hook_desc *desc);
+	int  (*attach)(struct aegean_slot *slot);
+	void (*detach)(struct aegean_slot *slot);
+	void (*format_target)(const struct aegean_slot *slot,
+			      struct seq_file *m);
+	void (*dump)(struct seq_file *m);
+};
+
 struct aegean_slot {
 	struct list_head              list;
 	struct rcu_head               rcu;
 	refcount_t                    refcnt;
 	char                          name[AEGEAN_NAME_MAX];
 	enum aegean_hook_type         type;
-	u16                           port;
-	struct aegean_active_cb __rcu *active;
+	const struct aegean_backend_ops *ops;
+	u16                           port;		/* Target port for socket hooks */
+	struct list_head              entries;		/* Sorted active entries (slot_mutex) */
+	u32                           entry_count;
+	struct aegean_cb_chain __rcu *chain;		/* RCU hot-path snapshot */
 	void                         *backend_priv;
 	bool                          backend_attached;
 	u64 __percpu                 *invocations;
@@ -70,44 +116,79 @@ struct aegean_handle {
 	struct aegean_active_cb *cb;
 };
 
-static inline struct aegean_active_cb *
-aegean_slot_get_cb(struct aegean_slot *slot)
+/*
+ * Hot-path RCU chain helpers: caller must hold rcu_read_lock().
+ */
+static inline struct aegean_cb_chain *
+aegean_slot_get_chain_rcu(struct aegean_slot *slot)
 {
-	struct aegean_active_cb *cb;
-
-	rcu_read_lock();
-	cb = rcu_dereference(slot->active);
-	if (likely(cb && percpu_ref_tryget_live(&cb->ref)))
-		return cb;
-	rcu_read_unlock();
-	return NULL;
+	return rcu_dereference(slot->chain);
 }
 
-static inline void aegean_slot_put_cb(struct aegean_active_cb *cb)
+static inline bool aegean_cb_tryget(struct aegean_active_cb *cb)
+{
+	return likely(cb && percpu_ref_tryget_live(&cb->ref));
+}
+
+static inline void aegean_cb_put(struct aegean_active_cb *cb)
 {
 	percpu_ref_put(&cb->ref);
-	rcu_read_unlock();
 }
+
+static inline bool aegean_scope_matches_sock(const struct aegean_scope *scope,
+					     struct sock *sk)
+{
+	if (likely(!scope->flags))
+		return true;
+
+	if (scope->flags & AEGEAN_SCOPE_F_NETNS) {
+		if (!sk || sock_net(sk)->ns.inum != scope->netns_inum)
+			return false;
+	}
+
+	if (scope->flags & AEGEAN_SCOPE_F_CGROUP) {
+#ifdef CONFIG_SOCK_CGROUP_DATA
+		struct cgroup *cgrp;
+
+		if (!sk)
+			return false;
+		cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+		if (!cgrp || cgroup_id(cgrp) != scope->cgroup_id)
+			return false;
+#else
+		return false;
+#endif
+	}
+
+	return true;
+}
+
+/* Backend registry & slot core */
+int  aegean_backend_register(const struct aegean_backend_ops *ops);
+void aegean_backend_unregister(enum aegean_hook_type type);
+void aegean_backend_dump_all(struct seq_file *m);
 
 int  aegean_slot_init(void);
 void aegean_slot_exit(void);
 void aegean_slot_dump(struct seq_file *m);
 void aegean_slot_put(struct aegean_slot *slot);
 
+/* Persistent memory */
 int  aegean_mem_init(void);
 void aegean_mem_exit(void);
 void aegean_mem_dump(struct seq_file *m);
 
+/* Managed async timers & workqueue */
+int  aegean_async_init(void);
+void aegean_async_exit(void);
+void aegean_async_drain_cb(struct aegean_active_cb *cb);
+void aegean_async_dump(struct seq_file *m);
+
+/* Built-in hook backends */
 int  aegean_dgram_init(void);
 void aegean_dgram_exit(void);
-int  aegean_dgram_attach(struct aegean_slot *slot);
-void aegean_dgram_detach(struct aegean_slot *slot);
-void aegean_dgram_dump(struct seq_file *m);
 
 int  aegean_stream_init(void);
 void aegean_stream_exit(void);
-int  aegean_stream_attach(struct aegean_slot *slot);
-void aegean_stream_detach(struct aegean_slot *slot);
-void aegean_stream_dump(struct seq_file *m);
 
 #endif /* _AEGEAN_INTERNAL_H_ */

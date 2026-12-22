@@ -395,12 +395,14 @@ EXPORT_SYMBOL_GPL(aegean_dgram_emit);
 static int aegean_dgram_encap_rcv(struct sock *sk, struct sk_buff *skb)
 {
 	struct aegean_dgram_sock *ds;
-	struct aegean_active_cb *cb;
+	struct aegean_slot *slot;
+	struct aegean_cb_chain *chain;
 	struct aegean_dgram_ctx dctx;
-	struct aegean_dgram_verdict verdict;
 	const struct iphdr *iph;
 	const struct udphdr *uh;
-	enum aegean_dgram_act act;
+	const u8 *payload;
+	size_t payload_len;
+	u32 i;
 
 	rcu_read_lock();
 	ds = aegean_dgram_lookup_rcu(sk);
@@ -409,21 +411,20 @@ static int aegean_dgram_encap_rcv(struct sock *sk, struct sk_buff *skb)
 		return 1;
 	}
 
-	cb = aegean_slot_get_cb(ds->slot);
-	rcu_read_unlock();
-	if (unlikely(!cb || !cb->dgram.on_rx)) {
-		if (cb)
-			aegean_slot_put_cb(cb);
+	slot = ds->slot;
+	chain = aegean_slot_get_chain_rcu(slot);
+	if (unlikely(!chain || chain->count == 0)) {
+		rcu_read_unlock();
 		return 1;
 	}
 
 	if (unlikely(skb->len < sizeof(struct udphdr))) {
-		aegean_slot_put_cb(cb);
+		rcu_read_unlock();
 		return 1;
 	}
 
 	if (unlikely(skb_is_nonlinear(skb) && skb_linearize(skb))) {
-		aegean_slot_put_cb(cb);
+		rcu_read_unlock();
 		return 1;
 	}
 
@@ -436,37 +437,60 @@ static int aegean_dgram_encap_rcv(struct sock *sk, struct sk_buff *skb)
 	dctx.dport = uh->dest;
 	dctx.raw_ctx = skb;
 
-	verdict.reply_buf = NULL;
-	verdict.reply_len = 0;
+	payload = (const u8 *)(uh + 1);
+	payload_len = skb->len - sizeof(*uh);
 
-	aegean_slot_inc_calls(ds->slot);
-	act = cb->dgram.on_rx(&dctx, (const u8 *)(uh + 1),
-			      skb->len - sizeof(*uh), &verdict, cb->priv);
-	aegean_slot_put_cb(cb);
+	for (i = 0; i < chain->count; i++) {
+		struct aegean_active_cb *cb = chain->entries[i];
+		struct aegean_dgram_verdict verdict = { 0 };
+		enum aegean_dgram_act act;
 
-	switch (act) {
-	case AEGEAN_DGRAM_REPLY:
-		if (likely(verdict.reply_buf && verdict.reply_len > 0)) {
-			if (likely(aegean_dgram_reply_inplace(skb,
+		if (!aegean_cb_tryget(cb))
+			continue;
+		if (!cb->dgram.on_rx ||
+		    !aegean_scope_matches_sock(&cb->scope, sk)) {
+			aegean_cb_put(cb);
+			continue;
+		}
+
+		aegean_slot_inc_calls(slot);
+		act = cb->dgram.on_rx(&dctx, payload, payload_len,
+				      &verdict, cb->priv);
+
+		switch (act) {
+		case AEGEAN_DGRAM_REPLY:
+			if (likely(verdict.reply_buf &&
+				   verdict.reply_len > 0 &&
+				   aegean_dgram_reply_inplace(skb,
 							      verdict.reply_buf,
 							      verdict.reply_len) == 0)) {
+				aegean_cb_put(cb);
+				rcu_read_unlock();
 				this_cpu_inc(dgram_pcpu_stats.fast_replies);
 				return 0;
 			}
+			aegean_cb_put(cb);
+			rcu_read_unlock();
+			this_cpu_inc(dgram_pcpu_stats.passes);
+			return 1;
+
+		case AEGEAN_DGRAM_DROP:
+			aegean_cb_put(cb);
+			rcu_read_unlock();
+			this_cpu_inc(dgram_pcpu_stats.drops);
+			consume_skb(skb);
+			return 0;
+
+		case AEGEAN_DGRAM_PASS:
+		default:
+			aegean_cb_put(cb);
+			break;
 		}
-		this_cpu_inc(dgram_pcpu_stats.passes);
-		return 1;
-
-	case AEGEAN_DGRAM_DROP:
-		this_cpu_inc(dgram_pcpu_stats.drops);
-		consume_skb(skb);
-		return 0;
-
-	case AEGEAN_DGRAM_PASS:
-	default:
-		this_cpu_inc(dgram_pcpu_stats.passes);
-		return 1;
 	}
+
+	rcu_read_unlock();
+	this_cpu_inc(dgram_pcpu_stats.passes);
+	return 1;
 }
 
 static void aegean_dgram_detach_sock(struct aegean_dgram_sock *ds)
@@ -512,10 +536,22 @@ static int aegean_udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 	rcu_read_lock();
 	ds = aegean_dgram_lookup_rcu(sk);
 	if (ds && !READ_ONCE(ds->detached) && aegean_dgram_get_unless_zero(ds)) {
-		struct aegean_active_cb *cb = rcu_dereference(ds->slot->active);
+		struct aegean_cb_chain *chain =
+			aegean_slot_get_chain_rcu(ds->slot);
+		u32 i;
 
 		orig_prot = ds->orig_prot;
-		want_tx = (cb && cb->dgram.on_tx != NULL);
+		if (chain) {
+			for (i = 0; i < chain->count; i++) {
+				struct aegean_active_cb *cb = chain->entries[i];
+
+				if (cb && cb->dgram.on_tx &&
+				    aegean_scope_matches_sock(&cb->scope, sk)) {
+					want_tx = true;
+					break;
+				}
+			}
+		}
 	} else {
 		ds = NULL;
 	}
@@ -538,29 +574,43 @@ static int aegean_udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 
 	if (ds) {
 		if (ret > 0 && copied > 0 && tx_buf) {
-			struct aegean_active_cb *cb;
+			struct aegean_cb_chain *chain;
+			struct aegean_dgram_ctx dctx = { 0 };
+			struct inet_sock *inet = inet_sk(sk);
+			u32 i;
 
-			cb = aegean_slot_get_cb(ds->slot);
-			if (cb && cb->dgram.on_tx) {
-				struct aegean_dgram_ctx dctx = { 0 };
-				struct inet_sock *inet = inet_sk(sk);
+			dctx.saddr = inet->inet_saddr;
+			dctx.sport = inet->inet_sport;
+			if (msg->msg_name &&
+			    msg->msg_namelen >= sizeof(struct sockaddr_in)) {
+				const struct sockaddr_in *sin = msg->msg_name;
 
-				dctx.saddr = inet->inet_saddr;
-				dctx.sport = inet->inet_sport;
-				if (msg->msg_name &&
-				    msg->msg_namelen >= sizeof(struct sockaddr_in)) {
-					const struct sockaddr_in *sin = msg->msg_name;
-
-					dctx.daddr = sin->sin_addr.s_addr;
-					dctx.dport = sin->sin_port;
-				} else {
-					dctx.daddr = inet->inet_daddr;
-					dctx.dport = inet->inet_dport;
-				}
-				cb->dgram.on_tx(&dctx, tx_buf, copied, cb->priv);
+				dctx.daddr = sin->sin_addr.s_addr;
+				dctx.dport = sin->sin_port;
+			} else {
+				dctx.daddr = inet->inet_daddr;
+				dctx.dport = inet->inet_dport;
 			}
-			if (cb)
-				aegean_slot_put_cb(cb);
+
+			rcu_read_lock();
+			chain = aegean_slot_get_chain_rcu(ds->slot);
+			if (chain) {
+				for (i = 0; i < chain->count; i++) {
+					struct aegean_active_cb *cb =
+						chain->entries[i];
+
+					if (!aegean_cb_tryget(cb))
+						continue;
+					if (cb->dgram.on_tx &&
+					    aegean_scope_matches_sock(&cb->scope,
+								      sk))
+						cb->dgram.on_tx(&dctx, tx_buf,
+								copied,
+								cb->priv);
+					aegean_cb_put(cb);
+				}
+			}
+			rcu_read_unlock();
 		}
 		aegean_dgram_put(ds);
 	}
@@ -740,7 +790,7 @@ static void aegean_dgram_detach_port_socks(u16 port)
 	}
 }
 
-int aegean_dgram_attach(struct aegean_slot *slot)
+static int aegean_dgram_attach(struct aegean_slot *slot)
 {
 	struct aegean_dgram_port *pe;
 	u16 port = slot->port;
@@ -795,7 +845,7 @@ int aegean_dgram_attach(struct aegean_slot *slot)
 	return 0;
 }
 
-void aegean_dgram_detach(struct aegean_slot *slot)
+static void aegean_dgram_detach(struct aegean_slot *slot)
 {
 	struct aegean_dgram_port *pe = slot->backend_priv;
 	bool disable_encap = false;
@@ -827,7 +877,41 @@ void aegean_dgram_detach(struct aegean_slot *slot)
 	pr_info("dgram hook detached from UDP port %u\n", port);
 }
 
-void aegean_dgram_dump(struct seq_file *m)
+static int aegean_dgram_validate(const struct aegean_hook_desc *desc)
+{
+	if (desc->dgram.port == 0 || !desc->dgram.on_rx)
+		return -EINVAL;
+	return 0;
+}
+
+static int aegean_dgram_init_cb(struct aegean_active_cb *cb,
+				const struct aegean_hook_desc *desc)
+{
+	cb->dgram.on_rx = desc->dgram.on_rx;
+	cb->dgram.on_tx = desc->dgram.on_tx;
+	return 0;
+}
+
+static int aegean_dgram_init_slot(struct aegean_slot *slot,
+				  const struct aegean_hook_desc *desc)
+{
+	slot->port = desc->dgram.port;
+	return 0;
+}
+
+static bool aegean_dgram_target_matches(const struct aegean_slot *slot,
+					const struct aegean_hook_desc *desc)
+{
+	return slot->port == desc->dgram.port;
+}
+
+static void aegean_dgram_format_target(const struct aegean_slot *slot,
+				       struct seq_file *m)
+{
+	seq_printf(m, "port=%-6u", slot->port);
+}
+
+static void aegean_dgram_dump(struct seq_file *m)
 {
 	u64 fast_replies = 0, drops = 0, passes = 0, emits = 0;
 	int cpu;
@@ -850,12 +934,26 @@ void aegean_dgram_dump(struct seq_file *m)
 		   fast_replies, drops, passes, emits);
 }
 
+static const struct aegean_backend_ops aegean_dgram_backend_ops = {
+	.type           = AEGEAN_HOOK_SOCK_DGRAM,
+	.name           = "SOCK_DGRAM",
+	.validate       = aegean_dgram_validate,
+	.init_cb        = aegean_dgram_init_cb,
+	.init_slot      = aegean_dgram_init_slot,
+	.target_matches = aegean_dgram_target_matches,
+	.attach         = aegean_dgram_attach,
+	.detach         = aegean_dgram_detach,
+	.format_target  = aegean_dgram_format_target,
+	.dump           = aegean_dgram_dump,
+};
+
 int aegean_dgram_init(void)
 {
-	return 0;
+	return aegean_backend_register(&aegean_dgram_backend_ops);
 }
 
 void aegean_dgram_exit(void)
 {
+	aegean_backend_unregister(AEGEAN_HOOK_SOCK_DGRAM);
 	rcu_barrier();
 }

@@ -172,17 +172,17 @@ def main():
         rmmod_if_loaded("aegean")
         run("dmesg -C", check=False)
 
-        print("[1/7] Loading aegean.ko ...")
+        print("[1/8] Loading aegean.ko ...")
         run(f"insmod {CORE_KO}")
         assert lsmod_has("aegean")
         status = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "SOCK_DGRAM + SOCK_STREAM" in status, status
 
-        print("[2/7] Starting dummy UDP/TCP servers bound before plugin load ...")
+        print("[2/8] Starting dummy UDP/TCP servers bound before plugin load ...")
         udp_srv = DummyUDPServer(DGRAM_PORT)
         tcp_srv = DummyTCPServer(STREAM_PORT)
 
-        print("[3/7] Loading selftest.ko (v1) ...")
+        print("[3/8] Loading selftest.ko (v1) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
 
         print("      Testing SOCK_DGRAM PASS / REPLY / DROP / 1-to-N emit ...")
@@ -238,7 +238,7 @@ def main():
         assert recv_exact_lines(c, 1) == ["FAST_OK"]
         print("      OK: stream verdicts and pipelining passed")
 
-        print("[4/7] Unloading selftest while UDP socket and TCP connection stay open ...")
+        print("[4/8] Unloading selftest while UDP socket and TCP connection stay open ...")
         run("rmmod selftest")
         assert udp_exchange(b"PING") == b"SLOW:PING"
         c.sendall(b"AFTER_UNLOAD\n")
@@ -249,7 +249,7 @@ def main():
         dbg = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "selftest_state" in dbg, f"persistent mem missing:\n{dbg}"
 
-        print("[5/7] Reloading selftest (mem reuse + hot-swap + stress) ...")
+        print("[5/8] Reloading selftest (mem reuse + hot-swap + stress) ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_hotswap=1 stress_iters=100 destroy_mem_on_exit=1"
@@ -286,7 +286,7 @@ def main():
             f"unexpected stream counters: tx={stream_tx} v2={stream_v2}"
         )
 
-        print("[6/7] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
+        print("[6/8] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
         late = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         late.bind(("127.0.0.1", DGRAM_PORT + 10))
@@ -297,9 +297,45 @@ def main():
         time.sleep(0.05)
         assert udp_exchange(b"PING") == b"PONG"
         print("      OK: late UDP bind intercepted")
-
-        print("[7/7] Unloading aegean.ko and checking dmesg ...")
         run("rmmod selftest")
+
+        print("[7/8] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
+        run(
+            f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
+            f"test_phase0=1 destroy_mem_on_exit=1"
+        )
+        # UDP chain: wrong_ns(5, skipped) -> match_ns(8, SCOPED) -> high(10, HI_HIGH_V2) -> low(20, PING)
+        assert udp_exchange(b"HI") == b"HI_HIGH_V2", "dgram high-priority hot-replaced entry failed"
+        assert udp_exchange(b"SCOPED") == b"SCOPED_OK", "dgram matching netns scope failed"
+        assert udp_exchange(b"PING") == b"PONG", "dgram pass-through to low-priority entry failed"
+        assert udp_exchange(b"FALLBACK") == b"SLOW:FALLBACK", "dgram chain fallback to userspace failed"
+
+        # TCP chain: high(10, CHAIN\n) -> low(20, FAST\n) -> userspace
+        tcp_srv.accepted_evt.clear()
+        c3 = socket.create_connection(("127.0.0.1", STREAM_PORT), timeout=2.0)
+        assert tcp_srv.accepted_evt.wait(timeout=2.0), "TCP server did not accept c3"
+        c3.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        c3.sendall(b"CHAIN\nFAST\nFALLBACK\n")
+        lines3 = recv_exact_lines(c3, 3)
+        assert lines3 == ["CHAIN_HIGH", "FAST_OK", "SLOW:FALLBACK"], f"stream chain order: {lines3}"
+        c3.close()
+
+        status_p0 = run("cat /sys/kernel/debug/aegean/status").stdout
+        assert "chain=4" in status_p0 and "entry=high" in status_p0 and "entry=low" in status_p0, (
+            f"unexpected Phase 0 status dump:\n{status_p0}"
+        )
+        assert "[Managed Async]" in status_p0, f"missing Managed Async section:\n{status_p0}"
+
+        p0_log = dmesg_tail()
+        assert "phase0 async+excl passed" in p0_log, f"phase0 async+excl check missing:\n{p0_log}"
+        print("      OK: multi-policy chains, scope filter, EXCL, and timer/wq drain passed")
+
+        print("[8/8] Unloading aegean.ko and checking dmesg ...")
+        run("rmmod selftest")
+        status_after = run("cat /sys/kernel/debug/aegean/status").stdout
+        assert "active_timers=0" in status_after and "active_works=0" in status_after, (
+            f"async leak detected:\n{status_after}"
+        )
         run("rmmod aegean")
         full_log = run("dmesg").stdout
         for bad in ("BUG:", "WARNING:", "Call Trace:", "KASAN:", "general protection fault"):

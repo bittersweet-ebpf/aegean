@@ -12,7 +12,8 @@
   - 内核持有连接期间（无待处理透传），用户态 `poll` 会屏蔽 `EPOLLIN`/`EPOLLRDNORM`/`EPOLLPRI`，`recvmsg` 会等待或返回 `-EAGAIN`。
 - **当前不支持的范围**：
   - **仅挂载注册后新 `accept()` 的连接**，不会回溯接管注册前已建立的旧 TCP 连接。
-  - 同一 TCP 端口仅允许挂载 1 个活跃槽位（同 `slot_name` 支持不断流热替换，不同 `slot_name` 返回 `-EADDRINUSE`）。
+  - 同一 TCP 端口通过同一个 `slot_name` 支持**最多 16 个多策略优先级链**（详见 [slot.md](slot.md)）；不同 `slot_name` 绑定同一端口返回 `-EADDRINUSE`。
+  - 支持条目级 `scope` 过滤（`AEGEAN_SCOPE_F_NETNS` / `AEGEAN_SCOPE_F_CGROUP`）；返回 `AEGEAN_STREAM_PASSTHROUGH` 时继续执行链中下一个策略，返回 `CONSUME_*`/`NEED_MORE` 立即短路。
   - 当前无 `on_close` 连接断开回调（见第 4 节 `conn_priv` 注意事项）。
 
 ---

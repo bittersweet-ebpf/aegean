@@ -279,6 +279,63 @@ static void aegean_conn_queue_work(struct aegean_conn *conn)
 			      &conn->work);
 }
 
+/*
+ * Walk the slot's RCU priority chain for one stream RX peek.
+ * Caller must hold local_bh_disable() and rcu_read_lock().
+ * On CONSUME_REPLY / CONSUME_SILENT, *out_cb holds a live percpu_ref that
+ * the caller MUST release with aegean_cb_put(*out_cb) after stashing reply_buf.
+ */
+static enum aegean_stream_act
+aegean_stream_eval_chain(struct aegean_conn *conn,
+			 const u8 *peek_buf, size_t peeked,
+			 struct aegean_stream_verdict *verdict,
+			 struct aegean_active_cb **out_cb,
+			 bool *had_any_cb)
+{
+	struct aegean_cb_chain *chain = aegean_slot_get_chain_rcu(conn->slot);
+	u32 i;
+
+	*out_cb = NULL;
+	*had_any_cb = false;
+	if (unlikely(!chain || chain->count == 0))
+		return AEGEAN_STREAM_PASSTHROUGH;
+
+	for (i = 0; i < chain->count; i++) {
+		struct aegean_active_cb *cb = chain->entries[i];
+		enum aegean_stream_act act;
+
+		if (!aegean_cb_tryget(cb))
+			continue;
+		if (!cb->stream.on_rx ||
+		    !aegean_scope_matches_sock(&cb->scope, conn->sk)) {
+			aegean_cb_put(cb);
+			continue;
+		}
+
+		*had_any_cb = true;
+		memset(verdict, 0, sizeof(*verdict));
+		aegean_slot_inc_calls(conn->slot);
+		act = cb->stream.on_rx(&conn->sctx, peek_buf, peeked,
+				       verdict, cb->priv);
+
+		if (act == AEGEAN_STREAM_PASSTHROUGH) {
+			aegean_cb_put(cb);
+			continue;
+		}
+
+		if (act == AEGEAN_STREAM_CONSUME_REPLY ||
+		    act == AEGEAN_STREAM_CONSUME_SILENT) {
+			*out_cb = cb;
+			return act;
+		}
+
+		aegean_cb_put(cb);
+		return AEGEAN_STREAM_NEED_MORE;
+	}
+
+	return AEGEAN_STREAM_PASSTHROUGH;
+}
+
 static void aegean_conn_worker(struct work_struct *work)
 {
 	struct aegean_conn *conn = container_of(work, struct aegean_conn, work);
@@ -374,9 +431,10 @@ static void aegean_conn_worker(struct work_struct *work)
 		}
 
 		{
-			struct aegean_active_cb *cb;
+			struct aegean_active_cb *cb = NULL;
 			struct aegean_stream_verdict verdict;
 			enum aegean_stream_act act;
+			bool had_any_cb = false;
 			u8 *peek_buf;
 			u32 cur_seq = 0;
 			bool has_fin = false;
@@ -412,21 +470,10 @@ static void aegean_conn_worker(struct work_struct *work)
 				break;
 			}
 
-			cb = aegean_slot_get_cb(conn->slot);
-			if (!cb) {
-				local_bh_enable();
-				spin_lock_irqsave(&conn->lock, flags);
-				conn->pending_passthrough++;
-				conn->work_queued = false;
-				spin_unlock_irqrestore(&conn->lock, flags);
-				wake_user = true;
-				break;
-			}
-
-			memset(&verdict, 0, sizeof(verdict));
-			aegean_slot_inc_calls(conn->slot);
-			act = cb->stream.on_rx(&conn->sctx, peek_buf, peeked,
-					       &verdict, cb->priv);
+			rcu_read_lock();
+			act = aegean_stream_eval_chain(conn, peek_buf, peeked,
+						       &verdict, &cb,
+						       &had_any_cb);
 
 			if (act == AEGEAN_STREAM_CONSUME_SILENT &&
 			    verdict.consume_len > 0 &&
@@ -434,7 +481,9 @@ static void aegean_conn_worker(struct work_struct *work)
 				size_t clen = verdict.consume_len;
 				struct tcp_sock *tp = tcp_sk(sk);
 
-				aegean_slot_put_cb(cb);
+				if (cb)
+					aegean_cb_put(cb);
+				rcu_read_unlock();
 				local_bh_enable();
 
 				if (READ_ONCE(tp->copied_seq) == cur_seq) {
@@ -468,14 +517,18 @@ static void aegean_conn_worker(struct work_struct *work)
 				}
 				spin_unlock_irqrestore(&conn->lock, flags);
 
-				aegean_slot_put_cb(cb);
+				if (cb)
+					aegean_cb_put(cb);
+				rcu_read_unlock();
 				local_bh_enable();
 				if (wake_user)
 					break;
 				continue;
 			}
 
-			aegean_slot_put_cb(cb);
+			if (cb)
+				aegean_cb_put(cb);
+			rcu_read_unlock();
 			local_bh_enable();
 
 			if (act == AEGEAN_STREAM_NEED_MORE) {
@@ -500,7 +553,8 @@ static void aegean_conn_worker(struct work_struct *work)
 			conn->pending_passthrough++;
 			conn->work_queued = false;
 			spin_unlock_irqrestore(&conn->lock, flags);
-			atomic64_inc(&stat_passthroughs);
+			if (had_any_cb)
+				atomic64_inc(&stat_passthroughs);
 			wake_user = true;
 			break;
 		}
@@ -597,21 +651,23 @@ static void aegean_sk_data_ready(struct sock *sk)
 		return;
 	}
 
-	cb = aegean_slot_get_cb(conn->slot);
-	if (unlikely(!cb)) {
-		local_bh_enable();
-		spin_lock_irqsave(&conn->lock, flags);
-		conn->rx_busy = false;
-		spin_unlock_irqrestore(&conn->lock, flags);
-		rcu_read_unlock();
-		if (orig_ready)
-			orig_ready(sk);
-		return;
-	}
+	{
+		bool had_any_cb = false;
 
-	memset(&verdict, 0, sizeof(verdict));
-	aegean_slot_inc_calls(conn->slot);
-	act = cb->stream.on_rx(&conn->sctx, peek_buf, peeked, &verdict, cb->priv);
+		cb = NULL;
+		act = aegean_stream_eval_chain(conn, peek_buf, peeked,
+					       &verdict, &cb, &had_any_cb);
+		if (!had_any_cb) {
+			local_bh_enable();
+			spin_lock_irqsave(&conn->lock, flags);
+			conn->rx_busy = false;
+			spin_unlock_irqrestore(&conn->lock, flags);
+			rcu_read_unlock();
+			if (orig_ready)
+				orig_ready(sk);
+			return;
+		}
+	}
 
 	if ((act == AEGEAN_STREAM_CONSUME_REPLY ||
 	     act == AEGEAN_STREAM_CONSUME_SILENT) &&
@@ -640,7 +696,8 @@ static void aegean_sk_data_ready(struct sock *sk)
 		}
 		spin_unlock_irqrestore(&conn->lock, flags);
 
-		aegean_slot_put_cb(cb);
+		if (cb)
+			aegean_cb_put(cb);
 		local_bh_enable();
 		rcu_read_unlock();
 
@@ -656,7 +713,8 @@ static void aegean_sk_data_ready(struct sock *sk)
 		return;
 	}
 
-	aegean_slot_put_cb(cb);
+	if (cb)
+		aegean_cb_put(cb);
 	local_bh_enable();
 
 	if (act == AEGEAN_STREAM_NEED_MORE) {
@@ -731,18 +789,30 @@ static int aegean_tcp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 			unsigned long flags;
 
 			if (tx_buf && copied > 0) {
-				struct aegean_active_cb *cb;
+				struct aegean_cb_chain *chain;
+				size_t n = min_t(size_t, (size_t)ret, copied);
+				u32 i;
 
-				cb = aegean_slot_get_cb(conn->slot);
-				if (cb) {
-					if (cb->stream.on_tx) {
-						size_t n = min_t(size_t, (size_t)ret,
-								 copied);
-						cb->stream.on_tx(&conn->sctx, tx_buf,
-								 n, cb->priv);
+				rcu_read_lock();
+				chain = aegean_slot_get_chain_rcu(conn->slot);
+				if (chain) {
+					for (i = 0; i < chain->count; i++) {
+						struct aegean_active_cb *cb =
+							chain->entries[i];
+
+						if (!aegean_cb_tryget(cb))
+							continue;
+						if (cb->stream.on_tx &&
+						    aegean_scope_matches_sock(&cb->scope,
+									      sk))
+							cb->stream.on_tx(&conn->sctx,
+									 tx_buf,
+									 n,
+									 cb->priv);
+						aegean_cb_put(cb);
 					}
-					aegean_slot_put_cb(cb);
 				}
+				rcu_read_unlock();
 			}
 
 			spin_lock_irqsave(&conn->lock, flags);
@@ -1078,7 +1148,7 @@ static void aegean_detach_conns_for_port(u16 port)
 	}
 }
 
-int aegean_stream_attach(struct aegean_slot *slot)
+static int aegean_stream_attach(struct aegean_slot *slot)
 {
 	struct aegean_port_entry *pe;
 	u16 port = slot->port;
@@ -1125,7 +1195,7 @@ int aegean_stream_attach(struct aegean_slot *slot)
 	return 0;
 }
 
-void aegean_stream_detach(struct aegean_slot *slot)
+static void aegean_stream_detach(struct aegean_slot *slot)
 {
 	struct aegean_port_entry *pe = slot->backend_priv;
 	u16 port;
@@ -1150,7 +1220,41 @@ void aegean_stream_detach(struct aegean_slot *slot)
 	pr_info("stream hook detached from TCP port %u\n", port);
 }
 
-void aegean_stream_dump(struct seq_file *m)
+static int aegean_stream_validate(const struct aegean_hook_desc *desc)
+{
+	if (desc->stream.port == 0 || !desc->stream.on_rx)
+		return -EINVAL;
+	return 0;
+}
+
+static int aegean_stream_init_cb(struct aegean_active_cb *cb,
+				 const struct aegean_hook_desc *desc)
+{
+	cb->stream.on_rx = desc->stream.on_rx;
+	cb->stream.on_tx = desc->stream.on_tx;
+	return 0;
+}
+
+static int aegean_stream_init_slot(struct aegean_slot *slot,
+				   const struct aegean_hook_desc *desc)
+{
+	slot->port = desc->stream.port;
+	return 0;
+}
+
+static bool aegean_stream_target_matches(const struct aegean_slot *slot,
+					 const struct aegean_hook_desc *desc)
+{
+	return slot->port == desc->stream.port;
+}
+
+static void aegean_stream_format_target(const struct aegean_slot *slot,
+					struct seq_file *m)
+{
+	seq_printf(m, "port=%-6u", slot->port);
+}
+
+static void aegean_stream_dump(struct seq_file *m)
 {
 	seq_puts(m, "[TCP Stream Backend]\n");
 	seq_printf(m,
@@ -1161,9 +1265,22 @@ void aegean_stream_dump(struct seq_file *m)
 		   atomic64_read(&stat_passthroughs));
 }
 
+static const struct aegean_backend_ops aegean_stream_backend_ops = {
+	.type           = AEGEAN_HOOK_SOCK_STREAM,
+	.name           = "SOCK_STREAM",
+	.validate       = aegean_stream_validate,
+	.init_cb        = aegean_stream_init_cb,
+	.init_slot      = aegean_stream_init_slot,
+	.target_matches = aegean_stream_target_matches,
+	.attach         = aegean_stream_attach,
+	.detach         = aegean_stream_detach,
+	.format_target  = aegean_stream_format_target,
+	.dump           = aegean_stream_dump,
+};
+
 int aegean_stream_init(void)
 {
-	int cpu;
+	int cpu, err;
 
 	aegean_stream_wq = alloc_workqueue("aegean_stream",
 					   WQ_HIGHPRI | WQ_PERCPU, 0);
@@ -1180,10 +1297,16 @@ int aegean_stream_init(void)
 	for_each_possible_cpu(cpu) {
 		u8 *buf = kmalloc_node(AEGEAN_STREAM_PEEK_MAX, GFP_KERNEL,
 				       cpu_to_node(cpu));
-		if (!buf)
+		if (!buf) {
+			err = -ENOMEM;
 			goto err_oom;
+		}
 		*per_cpu_ptr(aegean_rx_peek_bufs, cpu) = buf;
 	}
+
+	err = aegean_backend_register(&aegean_stream_backend_ops);
+	if (err)
+		goto err_oom;
 
 	return 0;
 
@@ -1198,12 +1321,14 @@ err_oom:
 	aegean_rx_peek_bufs = NULL;
 	destroy_workqueue(aegean_stream_wq);
 	aegean_stream_wq = NULL;
-	return -ENOMEM;
+	return err;
 }
 
 void aegean_stream_exit(void)
 {
 	int cpu;
+
+	aegean_backend_unregister(AEGEAN_HOOK_SOCK_STREAM);
 
 	for (;;) {
 		struct aegean_conn *target = NULL;

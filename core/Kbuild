@@ -5,6 +5,7 @@ aegean-y := \
 	main.o \
 	slot.o \
 	mem.o \
+	async.o \
 	hook/dgram.o \
 	hook/stream.o
 

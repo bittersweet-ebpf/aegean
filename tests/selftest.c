@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Mechanism-layer selftest plugin: dgram, 1-to-N emit, stream, hot-swap, mem.
+ * Mechanism-layer selftest plugin:
+ * - SOCK_DGRAM (PASS / REPLY / DROP / 1-to-N emit / on_tx)
+ * - SOCK_STREAM (NEED_MORE / CONSUME_REPLY / CONSUME_SILENT / PASSTHROUGH / on_tx)
+ * - Persistent memory reuse + hot-replace + stress
+ * - Phase 0: multi-policy RCU priority chains, EXCL, scope filter, managed timer/wq drain
  */
 #define pr_fmt(fmt) "selftest: " fmt
 
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/percpu.h>
 #include <linux/string.h>
 
@@ -34,6 +40,10 @@ static bool destroy_mem_on_exit;
 module_param(destroy_mem_on_exit, bool, 0444);
 MODULE_PARM_DESC(destroy_mem_on_exit, "Destroy persistent selftest memory on exit");
 
+static int test_phase0;
+module_param(test_phase0, int, 0444);
+MODULE_PARM_DESC(test_phase0, "If non-zero, enable Phase 0 chain, scope, and async tests");
+
 struct selftest_state {
 	u64 magic;
 	u64 load_count;
@@ -56,6 +66,19 @@ struct selftest_state {
 static struct selftest_state *g_state;
 static struct aegean_handle *h_dgram;
 static struct aegean_handle *h_stream;
+
+/* Phase 0 chain handles */
+static struct aegean_handle *h_dgram_high;
+static struct aegean_handle *h_dgram_wrong_ns;
+static struct aegean_handle *h_dgram_match_ns;
+static struct aegean_handle *h_stream_high;
+
+/* Phase 0 async test state */
+static DEFINE_MUTEX(async_test_mutex);
+static atomic64_t p0_timer_soft_fires  = ATOMIC64_INIT(0);
+static atomic64_t p0_timer_sleep_fires = ATOMIC64_INIT(0);
+static atomic64_t p0_work_norm_runs    = ATOMIC64_INIT(0);
+static atomic64_t p0_work_hi_runs      = ATOMIC64_INIT(0);
 
 static DEFINE_PER_CPU(char[64], st_dgram_reply);
 static DEFINE_PER_CPU(char[64], st_stream_reply);
@@ -114,6 +137,54 @@ selftest_dgram_rx_v2(struct aegean_dgram_ctx *dctx, const u8 *buf, size_t len,
 		     struct aegean_dgram_verdict *verdict, void *priv)
 {
 	return selftest_dgram_rx_common(dctx, buf, len, verdict, priv, true);
+}
+
+static enum aegean_dgram_act
+selftest_dgram_rx_high(struct aegean_dgram_ctx *dctx, const u8 *buf, size_t len,
+		       struct aegean_dgram_verdict *verdict, void *priv)
+{
+	const char *reply = priv ? (const char *)priv : "HI_HIGH";
+
+	if (len == 2 && memcmp(buf, "HI", 2) == 0) {
+		char *out = this_cpu_ptr(st_dgram_reply);
+		size_t mlen = strlen(reply);
+
+		memcpy(out, reply, mlen);
+		verdict->reply_buf = out;
+		verdict->reply_len = mlen;
+		return AEGEAN_DGRAM_REPLY;
+	}
+	return AEGEAN_DGRAM_PASS;
+}
+
+static enum aegean_dgram_act
+selftest_dgram_rx_wrong_ns(struct aegean_dgram_ctx *dctx,
+			   const u8 *buf, size_t len,
+			   struct aegean_dgram_verdict *verdict, void *priv)
+{
+	/* Must never be invoked when scoped to a non-matching netns */
+	char *out = this_cpu_ptr(st_dgram_reply);
+
+	memcpy(out, "WRONG_NS", 8);
+	verdict->reply_buf = out;
+	verdict->reply_len = 8;
+	return AEGEAN_DGRAM_REPLY;
+}
+
+static enum aegean_dgram_act
+selftest_dgram_rx_match_ns(struct aegean_dgram_ctx *dctx,
+			   const u8 *buf, size_t len,
+			   struct aegean_dgram_verdict *verdict, void *priv)
+{
+	if (len == 6 && memcmp(buf, "SCOPED", 6) == 0) {
+		char *out = this_cpu_ptr(st_dgram_reply);
+
+		memcpy(out, "SCOPED_OK", 9);
+		verdict->reply_buf = out;
+		verdict->reply_len = 9;
+		return AEGEAN_DGRAM_REPLY;
+	}
+	return AEGEAN_DGRAM_PASS;
 }
 
 static void selftest_dgram_tx(struct aegean_dgram_ctx *dctx,
@@ -175,10 +246,211 @@ selftest_stream_rx_v2(struct aegean_stream_ctx *sctx, const u8 *buf, size_t len,
 	return selftest_stream_rx_common(sctx, buf, len, verdict, priv, true);
 }
 
+static enum aegean_stream_act
+selftest_stream_rx_high(struct aegean_stream_ctx *sctx,
+			const u8 *buf, size_t len,
+			struct aegean_stream_verdict *verdict, void *priv)
+{
+	const u8 *nl = memchr(buf, '\n', len);
+	size_t line_len;
+
+	if (!nl)
+		return AEGEAN_STREAM_NEED_MORE;
+
+	line_len = (size_t)(nl - buf) + 1;
+	if (line_len == 6 && memcmp(buf, "CHAIN\n", 6) == 0) {
+		char *out = this_cpu_ptr(st_stream_reply);
+
+		memcpy(out, "CHAIN_HIGH\n", 11);
+		verdict->consume_len = line_len;
+		verdict->reply_buf = out;
+		verdict->reply_len = 11;
+		return AEGEAN_STREAM_CONSUME_REPLY;
+	}
+	return AEGEAN_STREAM_PASSTHROUGH;
+}
+
 static void selftest_stream_tx(struct aegean_stream_ctx *sctx,
 			       const u8 *buf, size_t len, void *priv)
 {
 	atomic64_inc(&g_state->stream_tx_seen);
+}
+
+/* ==================== Phase 0 async callbacks & self-check ==================== */
+
+static enum aegean_timer_act
+p0_timer_soft_cb(struct aegean_timer *timer, void *priv)
+{
+	atomic64_inc(&p0_timer_soft_fires);
+	return AEGEAN_TIMER_RESTART;
+}
+
+static enum aegean_timer_act
+p0_timer_sleep_cb(struct aegean_timer *timer, void *priv)
+{
+	/* Prove sleepable context works safely (mutex + msleep) */
+	mutex_lock(&async_test_mutex);
+	atomic64_inc(&p0_timer_sleep_fires);
+	mutex_unlock(&async_test_mutex);
+	usleep_range(200, 400);
+	return AEGEAN_TIMER_RESTART;
+}
+
+static void p0_work_norm_cb(struct aegean_work *work, void *priv)
+{
+	mutex_lock(&async_test_mutex);
+	atomic64_inc(&p0_work_norm_runs);
+	mutex_unlock(&async_test_mutex);
+}
+
+static void p0_work_hi_cb(struct aegean_work *work, void *priv)
+{
+	mutex_lock(&async_test_mutex);
+	atomic64_inc(&p0_work_hi_runs);
+	mutex_unlock(&async_test_mutex);
+}
+
+static int run_phase0_async_and_excl_checks(void)
+{
+	struct aegean_hook_desc tmp_desc = {
+		.slot_name  = "selftest_p0_async",
+		.entry_name = "owner",
+		.type       = AEGEAN_HOOK_SOCK_DGRAM,
+		.dgram = {
+			.port  = (u16)(dgram_port + 20),
+			.on_rx = selftest_dgram_rx_v1,
+		},
+	};
+	struct aegean_hook_desc excl_desc = tmp_desc;
+	struct aegean_handle *owner_h, *dup_h;
+	struct aegean_timer *t_soft = NULL, *t_sleep = NULL;
+	struct aegean_work *w_norm = NULL, *w_hi = NULL;
+	s64 sf_before, sl_before, sf_after, sl_after;
+	int err = 0;
+
+	atomic64_set(&p0_timer_soft_fires, 0);
+	atomic64_set(&p0_timer_sleep_fires, 0);
+	atomic64_set(&p0_work_norm_runs, 0);
+	atomic64_set(&p0_work_hi_runs, 0);
+
+	owner_h = aegean_hook_register(&tmp_desc);
+	if (IS_ERR(owner_h))
+		return PTR_ERR(owner_h);
+
+	/* Verify AEGEAN_HOOK_F_EXCL rejects duplicate entry_name */
+	excl_desc.flags = AEGEAN_HOOK_F_EXCL;
+	dup_h = aegean_hook_register(&excl_desc);
+	if (!IS_ERR(dup_h) || PTR_ERR(dup_h) != -EEXIST) {
+		pr_err("phase0: EXCL check failed (err=%ld)\n",
+		       IS_ERR(dup_h) ? PTR_ERR(dup_h) : 0);
+		if (!IS_ERR(dup_h))
+			aegean_hook_unregister(dup_h);
+		aegean_hook_unregister(owner_h);
+		return -EINVAL;
+	}
+
+	t_soft = aegean_timer_create(owner_h, p0_timer_soft_cb, NULL,
+				     AEGEAN_TIMER_F_SOFTIRQ);
+	if (IS_ERR(t_soft)) {
+		err = PTR_ERR(t_soft);
+		t_soft = NULL;
+		goto out;
+	}
+
+	t_sleep = aegean_timer_create(owner_h, p0_timer_sleep_cb, NULL,
+				      AEGEAN_TIMER_F_SLEEPABLE);
+	if (IS_ERR(t_sleep)) {
+		err = PTR_ERR(t_sleep);
+		t_sleep = NULL;
+		goto out;
+	}
+
+	w_norm = aegean_work_create(owner_h, p0_work_norm_cb, NULL,
+				    AEGEAN_WQ_F_NORMAL);
+	if (IS_ERR(w_norm)) {
+		err = PTR_ERR(w_norm);
+		w_norm = NULL;
+		goto out;
+	}
+
+	w_hi = aegean_work_create(NULL, p0_work_hi_cb, NULL,
+				  AEGEAN_WQ_F_HIGHPRI);
+	if (IS_ERR(w_hi)) {
+		err = PTR_ERR(w_hi);
+		w_hi = NULL;
+		goto out;
+	}
+
+	err = aegean_timer_start(t_soft, 1000000ULL, 1000000ULL); /* 1ms */
+	if (err)
+		goto out;
+	err = aegean_timer_start(t_sleep, 2000000ULL, 2000000ULL); /* 2ms */
+	if (err)
+		goto out;
+
+	if (aegean_work_schedule(w_norm) < 0 ||
+	    aegean_work_schedule(w_hi) < 0) {
+		err = -EIO;
+		goto out;
+	}
+
+	msleep(30);
+	aegean_work_flush(w_norm);
+	aegean_work_flush(w_hi);
+
+	/*
+	 * Unregister owner hook WHILE periodic timers are still armed:
+	 * aegean_hook_unregister() must automatically stop & drain t_soft,
+	 * t_sleep, and w_norm before returning.
+	 */
+	aegean_hook_unregister(owner_h);
+	owner_h = NULL;
+
+	/* Post-drain scheduling must be rejected with -ESHUTDOWN */
+	if (aegean_timer_start(t_soft, 1000000ULL, 0) != -ESHUTDOWN ||
+	    aegean_work_schedule(w_norm) != -ESHUTDOWN) {
+		pr_err("phase0: expected -ESHUTDOWN after owner unregister\n");
+		err = -EINVAL;
+		goto out;
+	}
+
+	sf_before = atomic64_read(&p0_timer_soft_fires);
+	sl_before = atomic64_read(&p0_timer_sleep_fires);
+	msleep(15);
+	sf_after = atomic64_read(&p0_timer_soft_fires);
+	sl_after = atomic64_read(&p0_timer_sleep_fires);
+
+	if (sf_before < 3 || sl_before < 3 ||
+	    atomic64_read(&p0_work_norm_runs) < 1 ||
+	    atomic64_read(&p0_work_hi_runs) < 1) {
+		pr_err("phase0: insufficient async fires (soft=%lld sleep=%lld wnorm=%lld whi=%lld)\n",
+		       sf_before, sl_before,
+		       atomic64_read(&p0_work_norm_runs),
+		       atomic64_read(&p0_work_hi_runs));
+		err = -EIO;
+		goto out;
+	}
+
+	if (sf_after != sf_before || sl_after != sl_before) {
+		pr_err("phase0: timer fired after owner unregister! (%lld->%lld, %lld->%lld)\n",
+		       sf_before, sf_after, sl_before, sl_after);
+		err = -EIO;
+		goto out;
+	}
+
+	pr_info("phase0 async+excl passed (soft=%lld sleep=%lld wnorm=%lld whi=%lld)\n",
+		sf_after, sl_after,
+		atomic64_read(&p0_work_norm_runs),
+		atomic64_read(&p0_work_hi_runs));
+
+out:
+	aegean_hook_unregister(owner_h);
+	/* Safe to destroy even after owner already drained them */
+	aegean_timer_destroy(t_soft);
+	aegean_timer_destroy(t_sleep);
+	aegean_work_destroy(w_norm);
+	aegean_work_destroy(w_hi);
+	return err;
 }
 
 static int run_stress_loop(int iters)
@@ -242,6 +514,8 @@ static int __init selftest_init(void)
 	if (dgram_port > 0) {
 		struct aegean_hook_desc d_desc = {
 			.slot_name = "selftest_dgram",
+			.entry_name = test_phase0 ? "low" : NULL,
+			.priority = test_phase0 ? 20 : 0,
 			.type = AEGEAN_HOOK_SOCK_DGRAM,
 			.dgram = {
 				.port = (u16)dgram_port,
@@ -270,11 +544,87 @@ static int __init selftest_init(void)
 			}
 			aegean_hook_unregister(old_h);
 		}
+
+		if (test_phase0) {
+			struct aegean_hook_desc hi_desc = {
+				.slot_name  = "selftest_dgram",
+				.entry_name = "high",
+				.priority   = 10,
+				.type       = AEGEAN_HOOK_SOCK_DGRAM,
+				.priv       = "HI_HIGH",
+				.dgram = {
+					.port  = (u16)dgram_port,
+					.on_rx = selftest_dgram_rx_high,
+				},
+			};
+			struct aegean_hook_desc wrong_ns = {
+				.slot_name  = "selftest_dgram",
+				.entry_name = "wrong_ns",
+				.priority   = 5,
+				.type       = AEGEAN_HOOK_SOCK_DGRAM,
+				.scope = {
+					.flags      = AEGEAN_SCOPE_F_NETNS,
+					.netns_inum = 0x7fffffffU,
+				},
+				.dgram = {
+					.port  = (u16)dgram_port,
+					.on_rx = selftest_dgram_rx_wrong_ns,
+				},
+			};
+			struct aegean_hook_desc match_ns = {
+				.slot_name  = "selftest_dgram",
+				.entry_name = "match_ns",
+				.priority   = 8,
+				.type       = AEGEAN_HOOK_SOCK_DGRAM,
+				.scope = {
+					.flags      = AEGEAN_SCOPE_F_NETNS,
+					.netns_inum = aegean_current_netns_inum(),
+				},
+				.dgram = {
+					.port  = (u16)dgram_port,
+					.on_rx = selftest_dgram_rx_match_ns,
+				},
+			};
+			struct aegean_handle *old_hi;
+
+			h_dgram_high = aegean_hook_register(&hi_desc);
+			if (IS_ERR(h_dgram_high)) {
+				err = PTR_ERR(h_dgram_high);
+				h_dgram_high = NULL;
+				goto err_cleanup;
+			}
+			/* Hot-replace ONLY the high entry while low stays intact */
+			old_hi = h_dgram_high;
+			hi_desc.priv = "HI_HIGH_V2";
+			h_dgram_high = aegean_hook_register(&hi_desc);
+			if (IS_ERR(h_dgram_high)) {
+				err = PTR_ERR(h_dgram_high);
+				h_dgram_high = old_hi;
+				goto err_cleanup;
+			}
+			aegean_hook_unregister(old_hi);
+
+			h_dgram_wrong_ns = aegean_hook_register(&wrong_ns);
+			if (IS_ERR(h_dgram_wrong_ns)) {
+				err = PTR_ERR(h_dgram_wrong_ns);
+				h_dgram_wrong_ns = NULL;
+				goto err_cleanup;
+			}
+
+			h_dgram_match_ns = aegean_hook_register(&match_ns);
+			if (IS_ERR(h_dgram_match_ns)) {
+				err = PTR_ERR(h_dgram_match_ns);
+				h_dgram_match_ns = NULL;
+				goto err_cleanup;
+			}
+		}
 	}
 
 	if (stream_port > 0) {
 		struct aegean_hook_desc s_desc = {
 			.slot_name = "selftest_stream",
+			.entry_name = test_phase0 ? "low" : NULL,
+			.priority = test_phase0 ? 20 : 0,
 			.type = AEGEAN_HOOK_SOCK_STREAM,
 			.stream = {
 				.port = (u16)stream_port,
@@ -303,6 +653,32 @@ static int __init selftest_init(void)
 			}
 			aegean_hook_unregister(old_h);
 		}
+
+		if (test_phase0) {
+			struct aegean_hook_desc s_hi = {
+				.slot_name  = "selftest_stream",
+				.entry_name = "high",
+				.priority   = 10,
+				.type       = AEGEAN_HOOK_SOCK_STREAM,
+				.stream = {
+					.port  = (u16)stream_port,
+					.on_rx = selftest_stream_rx_high,
+				},
+			};
+
+			h_stream_high = aegean_hook_register(&s_hi);
+			if (IS_ERR(h_stream_high)) {
+				err = PTR_ERR(h_stream_high);
+				h_stream_high = NULL;
+				goto err_cleanup;
+			}
+		}
+	}
+
+	if (test_phase0) {
+		err = run_phase0_async_and_excl_checks();
+		if (err)
+			goto err_cleanup;
 	}
 
 	if (stress_iters > 0) {
@@ -312,12 +688,17 @@ static int __init selftest_init(void)
 		pr_info("stress loop passed (%d iterations)\n", stress_iters);
 	}
 
-	pr_info("loaded: reused=%d load_count=%llu dgram_port=%d stream_port=%d hotswap=%d\n",
-		reused, g_state->load_count, dgram_port, stream_port, test_hotswap);
+	pr_info("loaded: reused=%d load_count=%llu dgram_port=%d stream_port=%d hotswap=%d phase0=%d\n",
+		reused, g_state->load_count, dgram_port, stream_port,
+		test_hotswap, test_phase0);
 	return 0;
 
 err_cleanup:
+	aegean_hook_unregister(h_stream_high);
 	aegean_hook_unregister(h_stream);
+	aegean_hook_unregister(h_dgram_match_ns);
+	aegean_hook_unregister(h_dgram_wrong_ns);
+	aegean_hook_unregister(h_dgram_high);
 	aegean_hook_unregister(h_dgram);
 	aegean_mem_put(g_state);
 	return err;
@@ -340,7 +721,11 @@ static void __exit selftest_exit(void)
 		atomic64_read(&g_state->stream_tx_seen),
 		atomic64_read(&g_state->stream_v2_hits));
 
+	aegean_hook_unregister(h_stream_high);
 	aegean_hook_unregister(h_stream);
+	aegean_hook_unregister(h_dgram_match_ns);
+	aegean_hook_unregister(h_dgram_wrong_ns);
+	aegean_hook_unregister(h_dgram_high);
 	aegean_hook_unregister(h_dgram);
 	aegean_mem_put(g_state);
 
