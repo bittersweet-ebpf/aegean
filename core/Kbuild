@@ -15,6 +15,8 @@ aegean-y := \
 	hook/dgram.o \
 	hook/stream.o \
 	hook/sock_ext.o \
-	hook/net_pkt.o
+	hook/net_pkt.o \
+	hook/trace.o \
+	hook/klp.o
 
 ccflags-y := -I$(src)/../include -I$(src) -Wall -Wextra -Wno-unused-parameter

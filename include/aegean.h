@@ -18,7 +18,9 @@
 #include <linux/types.h>
 #include "aegean_uapi.h"
 
+struct klp_patch;
 struct net;
+struct pt_regs;
 struct seq_file;
 struct sk_buff;
 struct sock;
@@ -241,6 +243,82 @@ int aegean_pkt_l4_csum_update(struct sk_buff *skb);
 int aegean_lwt_encap_ip4(struct sk_buff *skb, __be32 saddr, __be32 daddr,
 			 u8 proto);
 
+/* ==================== 4b. Tracing, Profiling & Function Override hooks ==================== */
+
+/* 1. Static / raw writable tracepoint (up to 5 register args, zero stack read) */
+struct aegean_tp_ctx {
+	const char   *tp_name;
+	unsigned long args[5];
+	u32           cpu;
+	u32           pid;
+};
+
+typedef void (*aegean_tp_fn)(struct aegean_tp_ctx *ctx, void *priv);
+
+/* 2. Ftrace fentry / multi-function tracing */
+struct aegean_ftrace_ctx {
+	unsigned long   ip;
+	unsigned long   parent_ip;
+	struct pt_regs *regs;
+	unsigned long   args[6];
+	u32             cpu;
+	u32             pid;
+};
+
+typedef void (*aegean_ftrace_fn)(struct aegean_ftrace_ctx *ctx, void *priv);
+
+/* 3. Kernel kprobe / kretprobe */
+struct aegean_kprobe_ctx {
+	unsigned long   ip;
+	struct pt_regs *regs;
+	unsigned long   args[6];	/* Valid on entry (is_ret == false) */
+	long            retval;		/* Valid on return (is_ret == true) */
+	bool            is_ret;
+	u32             cpu;
+	u32             pid;
+};
+
+typedef void (*aegean_kprobe_fn)(struct aegean_kprobe_ctx *ctx, void *priv);
+
+/* 4. Perf event PMU / software counter profiling */
+struct aegean_perf_ctx {
+	struct pt_regs *regs;
+	u64             ip;
+	u64             sample_period;
+	u32             cpu;
+	u32             pid;
+	u32             tgid;
+};
+
+typedef void (*aegean_perf_fn)(struct aegean_perf_ctx *ctx, void *priv);
+
+/* 5. Userspace uprobe / uretprobe */
+struct aegean_uprobe_ctx {
+	struct pt_regs *regs;
+	unsigned long   ip;
+	unsigned long   offset;
+	long            retval;		/* Valid on return (is_ret == true) */
+	bool            is_ret;
+	u32             pid;
+	u32             tgid;
+};
+
+typedef void (*aegean_uprobe_fn)(struct aegean_uprobe_ctx *ctx, void *priv);
+
+/* 6. High-risk isolated fmod_ret function short-circuit / return override */
+struct aegean_fmod_ctx {
+	unsigned long   ip;
+	struct pt_regs *regs;
+	unsigned long   args[6];
+	long            override_ret;	/* Return value when do_override == true */
+	bool            do_override;	/* Set true to short-circuit target function */
+};
+
+typedef void (*aegean_fmod_fn)(struct aegean_fmod_ctx *ctx, void *priv);
+
+/* Safe wrapper around klp_enable_patch() with denylist verification (process ctx) */
+int aegean_klp_enable(struct klp_patch *patch);
+
 /* ==================== 5. Scope, registration & chains ==================== */
 
 #define AEGEAN_SCOPE_F_NETNS	0x01U	/* Match target netns inode (net->ns.inum) */
@@ -270,6 +348,12 @@ enum aegean_hook_type {
 	AEGEAN_HOOK_PKT,
 	AEGEAN_HOOK_LWT,
 	AEGEAN_HOOK_RX_HANDLER,
+	AEGEAN_HOOK_TRACEPOINT,
+	AEGEAN_HOOK_FTRACE,
+	AEGEAN_HOOK_KPROBE,
+	AEGEAN_HOOK_PERF,
+	AEGEAN_HOOK_UPROBE,
+	AEGEAN_HOOK_FMOD_RET,
 	AEGEAN_HOOK_TYPE_MAX,
 };
 
@@ -324,6 +408,38 @@ struct aegean_hook_desc {
 			u32                  netns_inum;/* 0 -> init_net */
 			aegean_rx_handler_fn on_rx;
 		} rx_handler;
+		struct {
+			const char  *tp_name;		/* e.g. "sched_switch" */
+			aegean_tp_fn on_event;
+		} tracepoint;
+		struct {
+			/* Single symbol, glob ("vfs_*"), or comma-separated list */
+			const char      *filter;
+			aegean_ftrace_fn on_entry;
+		} ftrace;
+		struct {
+			const char      *symbol;
+			u32              offset;
+			aegean_kprobe_fn on_entry;	/* May be NULL if on_ret set */
+			aegean_kprobe_fn on_ret;	/* May be NULL if on_entry set */
+		} kprobe;
+		struct {
+			u32            attr_type;	/* PERF_TYPE_SOFTWARE / HARDWARE */
+			u64            config;		/* PERF_COUNT_* */
+			u64            sample_period;	/* Non-zero sample period */
+			int            cpu;		/* -1 = all online CPUs */
+			aegean_perf_fn on_sample;
+		} perf;
+		struct {
+			const char      *path;		/* Target binary/lib path */
+			u64              offset;	/* File offset in ELF */
+			aegean_uprobe_fn on_entry;	/* May be NULL if on_ret set */
+			aegean_uprobe_fn on_ret;	/* May be NULL if on_entry set */
+		} uprobe;
+		struct {
+			const char    *symbol;		/* Target ftrace-able kernel symbol */
+			aegean_fmod_fn on_call;
+		} fmod_ret;
 	};
 };
 

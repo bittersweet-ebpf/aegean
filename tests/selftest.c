@@ -14,11 +14,12 @@
 #include <linux/init.h>
 #include <linux/ip.h>
 #include <linux/kernel.h>
-#include <net/lwtunnel.h>
+#include <linux/livepatch.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/percpu.h>
+#include <linux/perf_event.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
@@ -26,6 +27,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/udp.h>
+#include <net/lwtunnel.h>
 
 #include "aegean.h"
 
@@ -60,6 +62,10 @@ MODULE_PARM_DESC(test_phase1, "If non-zero, enable Phase 1 state & ctl plane tes
 static int test_phase2;
 module_param(test_phase2, int, 0444);
 MODULE_PARM_DESC(test_phase2, "If non-zero, enable Phase 2 net_sock & net_pkt tests");
+
+static int test_phase3;
+module_param(test_phase3, int, 0444);
+MODULE_PARM_DESC(test_phase3, "If non-zero, enable Phase 3 trace/perf/uprobe/fmod_ret tests");
 
 struct selftest_state {
 	u64 magic;
@@ -129,6 +135,26 @@ static atomic64_t p2_l2_hits          = ATOMIC64_INIT(0);
 static atomic64_t p2_dgram_other_ns   = ATOMIC64_INIT(0);
 static atomic64_t p2_dgram_initns_hit = ATOMIC64_INIT(0);
 static u32        p2_init_netns_inum;
+
+/* Phase 3 tracing/profiling/fmod_ret test handles & counters */
+static struct aegean_handle     *h_p3_tp;
+static struct aegean_handle     *h_p3_ftrace;
+static struct aegean_handle     *h_p3_kprobe;
+static struct aegean_handle     *h_p3_perf;
+static struct aegean_handle     *h_p3_uprobe;
+static struct aegean_ringbuf    *g_p3_perf_rb;
+static struct aegean_ringbuf    *g_p3_utrace_rb;
+static struct aegean_ctl_handle *g_p3_ctl;
+
+static atomic64_t p3_tp_hits        = ATOMIC64_INIT(0);
+static atomic64_t p3_ftrace_hits    = ATOMIC64_INIT(0);
+static atomic64_t p3_kp_entry       = ATOMIC64_INIT(0);
+static atomic64_t p3_kp_ret         = ATOMIC64_INIT(0);
+static atomic64_t p3_perf_samples   = ATOMIC64_INIT(0);
+static atomic64_t p3_uprobe_entries = ATOMIC64_INIT(0);
+static atomic64_t p3_uprobe_rets    = ATOMIC64_INIT(0);
+static atomic64_t p3_uprobe_lastret = ATOMIC64_INIT(0);
+static atomic64_t p3_utrace_events  = ATOMIC64_INIT(0);
 
 static DEFINE_PER_CPU(char[64], st_dgram_reply);
 static DEFINE_PER_CPU(char[64], st_stream_reply);
@@ -691,6 +717,356 @@ static int run_phase2_init(void)
 
 err_out:
 	phase2_cleanup();
+	return err;
+}
+
+/* ==================== Phase 3 trace / perf / uprobe / fmod_ret ==================== */
+
+noinline long selftest_fmod_target(long x);
+noinline long selftest_fmod_target(long x)
+{
+	asm volatile("" : "+r"(x));
+	return x + 1;
+}
+
+static void p3_tp_cb(struct aegean_tp_ctx *ctx, void *priv)
+{
+	atomic64_inc(&p3_tp_hits);
+}
+
+static void p3_ftrace_cb(struct aegean_ftrace_ctx *ctx, void *priv)
+{
+	atomic64_inc(&p3_ftrace_hits);
+}
+
+static void p3_kprobe_cb(struct aegean_kprobe_ctx *ctx, void *priv)
+{
+	if (ctx->is_ret)
+		atomic64_inc(&p3_kp_ret);
+	else
+		atomic64_inc(&p3_kp_entry);
+}
+
+struct p3_perf_rec {
+	u64 ip;
+	u32 cpu;
+	u32 pid;
+};
+
+static void p3_perf_cb(struct aegean_perf_ctx *ctx, void *priv)
+{
+	struct p3_perf_rec rec = {
+		.ip  = ctx->ip,
+		.cpu = ctx->cpu,
+		.pid = ctx->pid,
+	};
+
+	atomic64_inc(&p3_perf_samples);
+	if (g_p3_perf_rb)
+		aegean_rb_submit(g_p3_perf_rb, &rec, sizeof(rec),
+				 AEGEAN_RB_F_AUTO_WAKEUP);
+}
+
+static void p3_uprobe_cb(struct aegean_uprobe_ctx *ctx, void *priv)
+{
+	if (ctx->is_ret) {
+		atomic64_inc(&p3_uprobe_rets);
+		atomic64_set(&p3_uprobe_lastret, ctx->retval);
+	} else {
+		atomic64_inc(&p3_uprobe_entries);
+	}
+}
+
+static void p3_fmod_cb(struct aegean_fmod_ctx *ctx, void *priv)
+{
+	if (ctx->args[0] == 42) {
+		ctx->override_ret = -13;
+		ctx->do_override  = true;
+	}
+}
+
+static void p3_utrace_consume_cb(const void *data, u32 len, void *ctx)
+{
+	atomic64_inc(&p3_utrace_events);
+}
+
+static int run_phase3_fmod_and_klp_check(void)
+{
+	struct aegean_hook_desc d;
+	struct aegean_handle *h;
+	long r1, r2, r3, r4;
+
+	/* 1. Verify safety denylist rejects critical kernel & wildcards */
+	memset(&d, 0, sizeof(d));
+	d.slot_name       = "selftest_fmod_deny";
+	d.type            = AEGEAN_HOOK_FMOD_RET;
+	d.fmod_ret.symbol = "schedule";
+	d.fmod_ret.on_call = p3_fmod_cb;
+	h = aegean_hook_register(&d);
+	if (!IS_ERR(h) || PTR_ERR(h) != -EPERM) {
+		if (!IS_ERR(h))
+			aegean_hook_unregister(h);
+		pr_err("phase3: fmod denylist failed for 'schedule'\n");
+		return -EINVAL;
+	}
+
+	d.fmod_ret.symbol = "vfs_*";
+	h = aegean_hook_register(&d);
+	if (!IS_ERR(h) || PTR_ERR(h) != -EPERM) {
+		if (!IS_ERR(h))
+			aegean_hook_unregister(h);
+		pr_err("phase3: fmod wildcard denylist failed\n");
+		return -EINVAL;
+	}
+
+	/* 2. Verify klp wrapper rejects denied symbol */
+	{
+		struct klp_func funcs[] = {
+			{ .old_name = "schedule", .new_func = (void *)selftest_fmod_target },
+			{ }
+		};
+		struct klp_object objs[] = {
+			{ .funcs = funcs },
+			{ }
+		};
+		struct klp_patch patch = {
+			.mod  = THIS_MODULE,
+			.objs = objs,
+		};
+		if (aegean_klp_enable(&patch) != -EPERM) {
+			pr_err("phase3: klp denylist check failed\n");
+			return -EINVAL;
+		}
+	}
+
+	/* 3. Live short-circuit + pass-through + clean revert */
+	r1 = selftest_fmod_target(42);
+	if (r1 != 43)
+		return -EIO;
+
+	memset(&d, 0, sizeof(d));
+	d.slot_name        = "selftest_fmod_live";
+	d.type             = AEGEAN_HOOK_FMOD_RET;
+	d.fmod_ret.symbol  = "selftest_fmod_target";
+	d.fmod_ret.on_call = p3_fmod_cb;
+	h = aegean_hook_register(&d);
+	if (IS_ERR(h)) {
+		pr_err("phase3: fmod attach failed: %ld\n", PTR_ERR(h));
+		return PTR_ERR(h);
+	}
+
+	r2 = selftest_fmod_target(42); /* overridden -> -13 */
+	r3 = selftest_fmod_target(10); /* pass-through -> 11 */
+	aegean_hook_unregister(h);
+	r4 = selftest_fmod_target(42); /* cleanly reverted -> 43 */
+
+	if (r2 != -13 || r3 != 11 || r4 != 43) {
+		pr_err("phase3: fmod mismatch r1=%ld r2=%ld r3=%ld r4=%ld\n",
+		       r1, r2, r3, r4);
+		return -EIO;
+	}
+	pr_info("phase3 fmod_ret+klp check passed (pre=%ld override=%ld pass=%ld revert=%ld)\n",
+		r1, r2, r3, r4);
+	return 0;
+}
+
+static int p3_ctl_fn(const void *in_buf, size_t in_len,
+		     void *out_buf, size_t *out_len, void *priv)
+{
+	char cmd[192];
+	char resp[192];
+	int n = 0;
+
+	if (!in_buf || in_len == 0)
+		return -EINVAL;
+	strscpy(cmd, in_buf, min_t(size_t, sizeof(cmd), in_len + 1));
+
+	if (strncmp(cmd, "UPROBE_ATTACH:", 14) == 0) {
+		char path[128];
+		unsigned long long off = 0;
+		struct aegean_hook_desc d;
+
+		if (sscanf(cmd + 14, "%127[^:]:%llx", path, &off) != 2)
+			return -EINVAL;
+		if (h_p3_uprobe) {
+			aegean_hook_unregister(h_p3_uprobe);
+			h_p3_uprobe = NULL;
+		}
+		atomic64_set(&p3_uprobe_entries, 0);
+		atomic64_set(&p3_uprobe_rets, 0);
+		atomic64_set(&p3_uprobe_lastret, 0);
+
+		memset(&d, 0, sizeof(d));
+		d.slot_name       = "selftest_p3_uprobe";
+		d.type            = AEGEAN_HOOK_UPROBE;
+		d.uprobe.path     = path;
+		d.uprobe.offset   = (u64)off;
+		d.uprobe.on_entry = p3_uprobe_cb;
+		d.uprobe.on_ret   = p3_uprobe_cb;
+		h_p3_uprobe = aegean_hook_register(&d);
+		if (IS_ERR(h_p3_uprobe)) {
+			int err = PTR_ERR(h_p3_uprobe);
+
+			h_p3_uprobe = NULL;
+			return err;
+		}
+		n = scnprintf(resp, sizeof(resp), "uprobe_ok");
+	} else if (strcmp(cmd, "UPROBE_DETACH") == 0) {
+		aegean_hook_unregister(h_p3_uprobe);
+		h_p3_uprobe = NULL;
+		n = scnprintf(resp, sizeof(resp), "uprobe_detached");
+	} else if (strcmp(cmd, "DRAIN_UTRACE") == 0) {
+		int c = aegean_rb_consume(g_p3_utrace_rb, p3_utrace_consume_cb,
+					  NULL, 0);
+		if (c < 0)
+			return c;
+		n = scnprintf(resp, sizeof(resp), "utrace=%lld",
+			      atomic64_read(&p3_utrace_events));
+	} else if (strcmp(cmd, "STATS") == 0) {
+		n = scnprintf(resp, sizeof(resp),
+			      "tp=%lld ft=%lld kpe=%lld kpr=%lld perf=%lld upe=%lld upr=%lld upl=%lld ut=%lld",
+			      atomic64_read(&p3_tp_hits),
+			      atomic64_read(&p3_ftrace_hits),
+			      atomic64_read(&p3_kp_entry),
+			      atomic64_read(&p3_kp_ret),
+			      atomic64_read(&p3_perf_samples),
+			      atomic64_read(&p3_uprobe_entries),
+			      atomic64_read(&p3_uprobe_rets),
+			      atomic64_read(&p3_uprobe_lastret),
+			      atomic64_read(&p3_utrace_events));
+	} else {
+		return -EINVAL;
+	}
+
+	if (out_buf && *out_len > 0) {
+		size_t cp = min_t(size_t, (size_t)n, *out_len);
+
+		memcpy(out_buf, resp, cp);
+		*out_len = cp;
+	} else {
+		*out_len = 0;
+	}
+	return 0;
+}
+
+static void phase3_cleanup(void)
+{
+	aegean_ctl_unregister(g_p3_ctl);
+	g_p3_ctl = NULL;
+	aegean_hook_unregister(h_p3_uprobe);
+	h_p3_uprobe = NULL;
+	aegean_hook_unregister(h_p3_perf);
+	h_p3_perf = NULL;
+	aegean_hook_unregister(h_p3_kprobe);
+	h_p3_kprobe = NULL;
+	aegean_hook_unregister(h_p3_ftrace);
+	h_p3_ftrace = NULL;
+	aegean_hook_unregister(h_p3_tp);
+	h_p3_tp = NULL;
+	aegean_rb_destroy(g_p3_utrace_rb);
+	g_p3_utrace_rb = NULL;
+	aegean_rb_destroy(g_p3_perf_rb);
+	g_p3_perf_rb = NULL;
+}
+
+static int run_phase3_init(void)
+{
+	struct aegean_hook_desc d;
+	int err;
+
+	atomic64_set(&p3_tp_hits, 0);
+	atomic64_set(&p3_ftrace_hits, 0);
+	atomic64_set(&p3_kp_entry, 0);
+	atomic64_set(&p3_kp_ret, 0);
+	atomic64_set(&p3_perf_samples, 0);
+	atomic64_set(&p3_uprobe_entries, 0);
+	atomic64_set(&p3_uprobe_rets, 0);
+	atomic64_set(&p3_uprobe_lastret, 0);
+	atomic64_set(&p3_utrace_events, 0);
+
+	err = run_phase3_fmod_and_klp_check();
+	if (err)
+		return err;
+
+	g_p3_perf_rb = aegean_rb_create("selftest_p3_perf_rb", 65536,
+					AEGEAN_RB_K2U);
+	if (IS_ERR(g_p3_perf_rb)) {
+		err = PTR_ERR(g_p3_perf_rb);
+		g_p3_perf_rb = NULL;
+		goto err_out;
+	}
+
+	g_p3_utrace_rb = aegean_rb_create("selftest_p3_utrace_rb", 65536,
+					  AEGEAN_RB_U2K);
+	if (IS_ERR(g_p3_utrace_rb)) {
+		err = PTR_ERR(g_p3_utrace_rb);
+		g_p3_utrace_rb = NULL;
+		goto err_out;
+	}
+
+	memset(&d, 0, sizeof(d));
+	d.slot_name           = "selftest_p3_tp";
+	d.type                = AEGEAN_HOOK_TRACEPOINT;
+	d.tracepoint.tp_name  = "sched_switch";
+	d.tracepoint.on_event = p3_tp_cb;
+	h_p3_tp = aegean_hook_register(&d);
+	if (IS_ERR(h_p3_tp)) {
+		err = PTR_ERR(h_p3_tp);
+		h_p3_tp = NULL;
+		goto err_out;
+	}
+
+	memset(&d, 0, sizeof(d));
+	d.slot_name       = "selftest_p3_ftrace";
+	d.type            = AEGEAN_HOOK_FTRACE;
+	d.ftrace.filter   = "vfs_read,vfs_write";
+	d.ftrace.on_entry = p3_ftrace_cb;
+	h_p3_ftrace = aegean_hook_register(&d);
+	if (IS_ERR(h_p3_ftrace)) {
+		err = PTR_ERR(h_p3_ftrace);
+		h_p3_ftrace = NULL;
+		goto err_out;
+	}
+
+	memset(&d, 0, sizeof(d));
+	d.slot_name       = "selftest_p3_kprobe";
+	d.type            = AEGEAN_HOOK_KPROBE;
+	d.kprobe.symbol   = "do_sys_openat2";
+	d.kprobe.on_entry = p3_kprobe_cb;
+	d.kprobe.on_ret   = p3_kprobe_cb;
+	h_p3_kprobe = aegean_hook_register(&d);
+	if (IS_ERR(h_p3_kprobe)) {
+		err = PTR_ERR(h_p3_kprobe);
+		h_p3_kprobe = NULL;
+		goto err_out;
+	}
+
+	memset(&d, 0, sizeof(d));
+	d.slot_name          = "selftest_p3_perf";
+	d.type               = AEGEAN_HOOK_PERF;
+	d.perf.attr_type     = PERF_TYPE_SOFTWARE;
+	d.perf.config        = PERF_COUNT_SW_CPU_CLOCK;
+	d.perf.sample_period = 1000000ULL;
+	d.perf.cpu           = -1;
+	d.perf.on_sample     = p3_perf_cb;
+	h_p3_perf = aegean_hook_register(&d);
+	if (IS_ERR(h_p3_perf)) {
+		err = PTR_ERR(h_p3_perf);
+		h_p3_perf = NULL;
+		goto err_out;
+	}
+
+	g_p3_ctl = aegean_ctl_register("selftest_p3_ctl", p3_ctl_fn, NULL);
+	if (IS_ERR(g_p3_ctl)) {
+		err = PTR_ERR(g_p3_ctl);
+		g_p3_ctl = NULL;
+		goto err_out;
+	}
+
+	return 0;
+
+err_out:
+	phase3_cleanup();
 	return err;
 }
 
@@ -1378,6 +1754,12 @@ static int __init selftest_init(void)
 			goto err_cleanup;
 	}
 
+	if (test_phase3) {
+		err = run_phase3_init();
+		if (err)
+			goto err_cleanup;
+	}
+
 	if (stress_iters > 0) {
 		err = run_stress_loop(stress_iters);
 		if (err)
@@ -1385,12 +1767,13 @@ static int __init selftest_init(void)
 		pr_info("stress loop passed (%d iterations)\n", stress_iters);
 	}
 
-	pr_info("loaded: reused=%d load_count=%llu dgram_port=%d stream_port=%d hotswap=%d phase0=%d phase1=%d phase2=%d\n",
+	pr_info("loaded: reused=%d load_count=%llu dgram_port=%d stream_port=%d hotswap=%d phase0=%d phase1=%d phase2=%d phase3=%d\n",
 		reused, g_state->load_count, dgram_port, stream_port,
-		test_hotswap, test_phase0, test_phase1, test_phase2);
+		test_hotswap, test_phase0, test_phase1, test_phase2, test_phase3);
 	return 0;
 
 err_cleanup:
+	phase3_cleanup();
 	phase2_cleanup();
 	phase1_cleanup();
 	aegean_hook_unregister(h_stream_high);
@@ -1420,6 +1803,7 @@ static void __exit selftest_exit(void)
 		atomic64_read(&g_state->stream_tx_seen),
 		atomic64_read(&g_state->stream_v2_hits));
 
+	phase3_cleanup();
 	phase2_cleanup();
 	phase1_cleanup();
 	aegean_hook_unregister(h_stream_high);

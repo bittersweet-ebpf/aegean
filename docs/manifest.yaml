@@ -1,7 +1,8 @@
-version: 4
+version: 5
 mechanism_layer: aegean
 header_root: include/aegean.h
 uapi_header: include/aegean_uapi.h
+utrace_header: tools/aegean_utrace.h
 ctl_device: /dev/aegean_ctl
 iter_proc_dir: /proc/aegean/iter
 cli_tool: tools/aegeanctl.py
@@ -108,4 +109,22 @@ modules:
     doc: docs/modules/net_pkt.md
     reference: tests/selftest.c
     replaces_ebpf: [SCHED_CLS, SCHED_ACT, NETFILTER, LWT_IN/OUT/XMIT/SEG6LOCAL, FLOW_DISSECTOR, DEVMAP, CPUMAP]
-    helpers: [aegean_pkt_clone_xmit, aegean_pkt_redirect_dev, aegean_pkt_redirect_cpu, aegean_pkt_flow_dissect, aegean_pkt_l4_csum_update, aegean_lwt_encap_ip4]
+
+  - name: trace
+    hook_types: [AEGEAN_HOOK_TRACEPOINT, AEGEAN_HOOK_FTRACE, AEGEAN_HOOK_KPROBE, AEGEAN_HOOK_PERF, AEGEAN_HOOK_UPROBE]
+    status: stable
+    header: include/aegean.h
+    utrace_header: tools/aegean_utrace.h
+    doc: docs/modules/trace.md
+    reference: tests/selftest.c
+    replaces_ebpf: [TRACEPOINT, RAW_TRACEPOINT, RAW_TRACEPOINT_WRITABLE, TRACING (fentry/MULTI), KPROBE, KRETPROBE, PERF_EVENT, UPROBE, URETPROBE]
+
+  - name: fmod_ret
+    hook_type: AEGEAN_HOOK_FMOD_RET
+    api_helper: aegean_klp_enable
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/fmod_ret.md
+    reference: tests/selftest.c
+    replaces_ebpf: [TRACING (fmod_ret)]
+    safety_denylist: true

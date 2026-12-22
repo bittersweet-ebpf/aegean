@@ -144,6 +144,12 @@ HOOK_TYPE_NAMES = {
     6: "PKT",
     7: "LWT",
     8: "RX_HANDLER",
+    9: "TRACEPOINT",
+    10: "FTRACE",
+    11: "KPROBE",
+    12: "PERF",
+    13: "UPROBE",
+    14: "FMOD_RET",
 }
 
 

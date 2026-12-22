@@ -71,6 +71,26 @@ struct aegean_active_cb {
 		struct {
 			aegean_rx_handler_fn on_rx;
 		} rx_handler;
+		struct {
+			aegean_tp_fn on_event;
+		} tracepoint;
+		struct {
+			aegean_ftrace_fn on_entry;
+		} ftrace;
+		struct {
+			aegean_kprobe_fn on_entry;
+			aegean_kprobe_fn on_ret;
+		} kprobe;
+		struct {
+			aegean_perf_fn on_sample;
+		} perf;
+		struct {
+			aegean_uprobe_fn on_entry;
+			aegean_uprobe_fn on_ret;
+		} uprobe;
+		struct {
+			aegean_fmod_fn on_call;
+		} fmod_ret;
 	};
 };
 
@@ -113,6 +133,12 @@ struct aegean_slot {
 	u16                           lwt_encap_type;
 	u32                           target_netns;
 	char                          ifname[IFNAMSIZ];
+	char                          target_sym[128];
+	u64                           target_off;
+	u32                           perf_type;
+	u64                           perf_config;
+	u64                           perf_period;
+	int                           perf_cpu;
 	struct list_head              entries;		/* Sorted active entries (slot_mutex) */
 	u32                           entry_count;
 	struct aegean_cb_chain __rcu *chain;		/* RCU hot-path snapshot */
@@ -200,6 +226,22 @@ static inline bool aegean_scope_matches_sock(const struct aegean_scope *scope,
 	return aegean_scope_matches_net(scope, sock_net(sk)->ns.inum, sk);
 }
 
+static inline bool aegean_scope_matches_current(const struct aegean_scope *scope)
+{
+	if (likely(!scope->flags))
+		return true;
+
+	if (scope->flags & AEGEAN_SCOPE_F_NETNS) {
+		if (aegean_current_netns_inum() != scope->netns_inum)
+			return false;
+	}
+	if (scope->flags & AEGEAN_SCOPE_F_CGROUP) {
+		if (aegean_current_cgroup_id() != scope->cgroup_id)
+			return false;
+	}
+	return true;
+}
+
 /* Backend registry & slot core */
 int  aegean_backend_register(const struct aegean_backend_ops *ops);
 void aegean_backend_unregister(enum aegean_hook_type type);
@@ -274,5 +316,11 @@ void aegean_sock_ext_exit(void);
 
 int  aegean_net_pkt_init(void);
 void aegean_net_pkt_exit(void);
+
+int  aegean_trace_init(void);
+void aegean_trace_exit(void);
+
+int  aegean_klp_init(void);
+void aegean_klp_exit(void);
 
 #endif /* _AEGEAN_INTERNAL_H_ */

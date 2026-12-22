@@ -467,6 +467,129 @@ def run_phase2_userspace_tests(tcp_srv):
         os.close(ctl_fd)
 
 
+def run_phase3_userspace_tests():
+    ctl_fd = os.open(ctl.DEV_PATH, os.O_RDWR)
+    bin_c = "/tmp/aegean_uprobe_test.c"
+    bin_exe = "/tmp/aegean_uprobe_test"
+    try:
+        # 1. Read PMU / software perf_event samples from K2U ringbuf via epoll
+        rreq = ctl.AegeanCtlOpenRb()
+        rreq.name = b"selftest_p3_perf_rb"
+        fcntl.ioctl(ctl_fd, ctl.AEGEAN_CTL_OPEN_RINGBUF, rreq)
+        rb_fd = rreq.fd
+        assert rb_fd >= 0 and rreq.data_size == 65536
+        mask = rreq.data_size - 1
+        page_sz = mmap.PAGESIZE
+        perf_ips = []
+        try:
+            with mmap.mmap(rb_fd, rreq.map_size, mmap.MAP_SHARED,
+                           mmap.PROT_READ | mmap.PROT_WRITE) as rmm:
+                # Burn CPU briefly (~30ms) to guarantee SW_CPU_CLOCK overflow samples
+                t_end = time.monotonic() + 0.04
+                x = 0
+                while time.monotonic() < t_end:
+                    x += 1
+
+                ep = select.epoll()
+                ep.register(rb_fd, select.EPOLLIN)
+                evts = ep.poll(1.0)
+                ep.close()
+                assert evts and (evts[0][1] & select.EPOLLIN), "perf ringbuf did not wake epoll"
+
+                prod_pos = struct.unpack_from("<Q", rmm, 64)[0]
+                cons_pos = struct.unpack_from("<Q", rmm, 128)[0]
+                while cons_pos < prod_pos:
+                    off = cons_pos & mask
+                    rec_len, rec_flags = struct.unpack_from("<II", rmm, page_sz + off)
+                    rec_sz = (8 + rec_len + 7) & ~7
+                    if not (rec_flags & 1) and rec_len >= 16:
+                        ip, cpu, pid = struct.unpack_from("<QII", rmm, page_sz + off + 8)
+                        perf_ips.append(ip)
+                    cons_pos += rec_sz
+                struct.pack_into("<Q", rmm, 128, cons_pos)
+        finally:
+            os.close(rb_fd)
+        assert len(perf_ips) >= 5 and any(ip != 0 for ip in perf_ips), (
+            f"too few perf samples from ringbuf: {len(perf_ips)}"
+        )
+        print(f"      OK: PERF -> K2U ringbuf delivered {len(perf_ips)} samples")
+
+        # 2. Build tiny ELF binary and test kernel uprobe/uretprobe + zero-copy aegean_utrace.h
+        utrace_inc = os.path.join(ROOT, "tools")
+        with open(bin_c, "w", encoding="utf-8") as f:
+            f.write(
+                '#include <stdio.h>\n'
+                '#include <stdint.h>\n'
+                '#include "aegean_utrace.h"\n'
+                '__attribute__((noinline)) long aegean_test_target(long v) {\n'
+                '    asm volatile("" : "+r"(v));\n'
+                '    return v * 2;\n'
+                '}\n'
+                'int main(void) {\n'
+                '    struct aegean_utrace_ring r;\n'
+                '    long sum = 0;\n'
+                '    for (int i = 0; i < 5; i++) sum += aegean_test_target(42);\n'
+                '    if (aegean_utrace_open(&r, "selftest_p3_utrace_rb") != 0) return 2;\n'
+                '    for (uint32_t i = 0; i < 100; i++) {\n'
+                '        if (aegean_utrace_emit(&r, &i, sizeof(i)) != 0) return 3;\n'
+                '    }\n'
+                '    aegean_utrace_close(&r);\n'
+                '    return (sum == 420) ? 0 : 1;\n'
+                '}\n'
+            )
+        run(["gcc", "-O2", f"-I{utrace_inc}", bin_c, "-o", bin_exe])
+        # Compute exact file offset of aegean_test_target via readelf
+        syms = run(["readelf", "-sW", bin_exe]).stdout
+        sym_vaddr = None
+        for line in syms.splitlines():
+            parts = line.split()
+            if parts and parts[-1] == "aegean_test_target":
+                sym_vaddr = int(parts[1], 16)
+                break
+        assert sym_vaddr is not None, f"symbol not found in {bin_exe}"
+        # Map virtual address -> file offset via PT_LOAD program headers
+        phdrs = run(["readelf", "-lW", bin_exe]).stdout
+        file_off = None
+        for line in phdrs.splitlines():
+            parts = line.split()
+            if parts and parts[0] == "LOAD":
+                p_off = int(parts[1], 16)
+                p_vaddr = int(parts[2], 16)
+                p_filesz = int(parts[4], 16)
+                if p_vaddr <= sym_vaddr < p_vaddr + p_filesz:
+                    file_off = sym_vaddr - p_vaddr + p_off
+                    break
+        assert file_off is not None, "could not map symbol vaddr to ELF file offset"
+
+        ares = ctl_call(ctl_fd, "selftest_p3_ctl",
+                        f"UPROBE_ATTACH:{bin_exe}:{file_off:x}".encode())
+        assert ares == "uprobe_ok", ares
+        run([bin_exe])
+        dres = ctl_call(ctl_fd, "selftest_p3_ctl", b"DRAIN_UTRACE")
+        assert dres == "utrace=100", f"utrace drain mismatch: {dres}"
+        ctl_call(ctl_fd, "selftest_p3_ctl", b"UPROBE_DETACH")
+
+        # 3. Verify all Phase 3 tracing counters + fmod_ret log
+        st = ctl_call(ctl_fd, "selftest_p3_ctl", b"STATS")
+        m = re.match(
+            r"tp=(\d+) ft=(\d+) kpe=(\d+) kpr=(\d+) perf=(\d+) "
+            r"upe=(\d+) upr=(\d+) upl=(-?\d+) ut=(\d+)",
+            st,
+        )
+        assert m, f"bad phase3 stats: {st}"
+        tp, ft, kpe, kpr, perf, upe, upr, upl, ut = map(int, m.groups())
+        assert tp >= 5 and ft >= 5 and kpe >= 1 and kpr >= 1 and perf >= 5, st
+        assert upe == 5 and upr == 5 and upl == 84 and ut == 100, st
+        log = dmesg_tail()
+        assert "phase3 fmod_ret+klp check passed" in log, log
+        print(f"      OK: TP/FTRACE/KPROBE/UPROBE/UTRACE/FMOD_RET verified ({st})")
+    finally:
+        for p in (bin_c, bin_exe):
+            if os.path.exists(p):
+                os.remove(p)
+        os.close(ctl_fd)
+
+
 def main():
     if os.geteuid() != 0:
         os.execvp("sudo", ["sudo", sys.executable] + sys.argv)
@@ -478,17 +601,17 @@ def main():
         rmmod_if_loaded("aegean")
         run("dmesg -C", check=False)
 
-        print("[1/10] Loading aegean.ko ...")
+        print("[1/11] Loading aegean.ko ...")
         run(f"insmod {CORE_KO}")
         assert lsmod_has("aegean")
         status = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "SOCK_DGRAM + SOCK_STREAM" in status, status
 
-        print("[2/10] Starting dummy UDP/TCP servers bound before plugin load ...")
+        print("[2/11] Starting dummy UDP/TCP servers bound before plugin load ...")
         udp_srv = DummyUDPServer(DGRAM_PORT)
         tcp_srv = DummyTCPServer(STREAM_PORT)
 
-        print("[3/10] Loading selftest.ko (v1) ...")
+        print("[3/11] Loading selftest.ko (v1) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
 
         print("      Testing SOCK_DGRAM PASS / REPLY / DROP / 1-to-N emit ...")
@@ -544,7 +667,7 @@ def main():
         assert recv_exact_lines(c, 1) == ["FAST_OK"]
         print("      OK: stream verdicts and pipelining passed")
 
-        print("[4/10] Unloading selftest while UDP socket and TCP connection stay open ...")
+        print("[4/11] Unloading selftest while UDP socket and TCP connection stay open ...")
         run("rmmod selftest")
         assert udp_exchange(b"PING") == b"SLOW:PING"
         c.sendall(b"AFTER_UNLOAD\n")
@@ -555,7 +678,7 @@ def main():
         dbg = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "selftest_state" in dbg, f"persistent mem missing:\n{dbg}"
 
-        print("[5/10] Reloading selftest (mem reuse + hot-swap + stress) ...")
+        print("[5/11] Reloading selftest (mem reuse + hot-swap + stress) ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_hotswap=1 stress_iters=100 destroy_mem_on_exit=1"
@@ -592,7 +715,7 @@ def main():
             f"unexpected stream counters: tx={stream_tx} v2={stream_v2}"
         )
 
-        print("[6/10] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
+        print("[6/11] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
         late = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         late.bind(("127.0.0.1", DGRAM_PORT + 10))
@@ -605,7 +728,7 @@ def main():
         print("      OK: late UDP bind intercepted")
         run("rmmod selftest")
 
-        print("[7/10] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
+        print("[7/11] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_phase0=1 destroy_mem_on_exit=1"
@@ -636,7 +759,7 @@ def main():
         assert "phase0 async+excl passed" in p0_log, f"phase0 async+excl check missing:\n{p0_log}"
         print("      OK: multi-policy chains, scope filter, EXCL, and timer/wq drain passed")
 
-        print("[8/10] Testing Phase 1: mem mmap, slab, bidirectional ringbuf, obj_storage, iter & kill -9 FD link ...")
+        print("[8/11] Testing Phase 1: mem mmap, slab, bidirectional ringbuf, obj_storage, iter & kill -9 FD link ...")
         run("rmmod selftest")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
@@ -644,7 +767,7 @@ def main():
         )
         run_phase1_userspace_tests()
 
-        print("[9/10] Testing Phase 2: net_sock (mirror/connect/ops/filter/reuseport) & net_pkt (L2/L3/LWT/netns) ...")
+        print("[9/11] Testing Phase 2: net_sock (mirror/connect/ops/filter/reuseport) & net_pkt (L2/L3/LWT/netns) ...")
         run("rmmod selftest")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
@@ -652,7 +775,15 @@ def main():
         )
         run_phase2_userspace_tests(tcp_srv)
 
-        print("[10/10] Unloading aegean.ko and checking dmesg ...")
+        print("[10/11] Testing Phase 3: tracepoint, multi-ftrace, kprobe/kretprobe, perf->ringbuf, uprobe, utrace & fmod_ret ...")
+        run("rmmod selftest")
+        run(
+            f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
+            f"test_phase3=1 destroy_mem_on_exit=1"
+        )
+        run_phase3_userspace_tests()
+
+        print("[11/11] Unloading aegean.ko and checking dmesg ...")
         run("rmmod selftest")
         status_after = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "active_timers=0" in status_after and "active_works=0" in status_after, (

@@ -19,6 +19,8 @@
 | TCP 字节流无损 Peek、跨连接转发/镜像、内核主动建连、`on_close`、Pipelining 保序 | `SK_SKB` (TCP)、`SK_MSG`、`SOCKMAP`/`SOCKHASH` | **`stream`** (`AEGEAN_HOOK_SOCK_STREAM`) | `include/aegean.h` | [modules/stream.md](modules/stream.md) | `tests/selftest.c` |
 | TCP 状态事件调优、入站报文过滤、UDP `SO_REUSEPORT` 自定义选流 | `SOCK_OPS`、`SOCKET_FILTER`、`SK_REUSEPORT`/`REUSEPORT_SOCKARRAY` | **`sock_ext`** (`SOCK_OPS` / `SOCK_FILTER` / `REUSEPORT`) | `include/aegean.h` | [modules/sock_ext.md](modules/sock_ext.md) | `tests/selftest.c` |
 | L2/L3 报文改包/校验和/克隆扇出、`DEVMAP`/`CPUMAP` 转发、流解析、轻量级隧道与 L2 `rx_handler` | `SCHED_CLS`/`ACT`、`NETFILTER`、`LWT_*`、`FLOW_DISSECTOR`、`DEVMAP`/`CPUMAP` | **`net_pkt`** (`PKT` / `LWT` / `RX_HANDLER`) | `include/aegean.h` | [modules/net_pkt.md](modules/net_pkt.md) | `tests/selftest.c` |
+| 通用静态 tracepoint、单/多函数 ftrace、kprobe/kretprobe、PMU 性能剖析、uprobe/uretprobe 与零拷贝用户态跳板 | `TRACEPOINT`、`RAW_TRACEPOINT(_WRITABLE)`、`TRACING(_MULTI)`、`KPROBE`、`PERF_EVENT`、`UPROBE` | **`trace`** (`TRACEPOINT` / `FTRACE` / `KPROBE` / `PERF` / `UPROBE`) | `include/aegean.h`, `tools/aegean_utrace.h` | [modules/trace.md](modules/trace.md) | `tests/selftest.c` |
+| 高风险隔离函数短路与返回值覆盖（可动态热卸载）+ 安全校验版内核活补丁封装 | `fmod_ret`（突破白名单限制） | **`fmod_ret` & `klp`** (`AEGEAN_HOOK_FMOD_RET` + `aegean_klp_enable`) | `include/aegean.h` | [modules/fmod_ret.md](modules/fmod_ret.md) | `tests/selftest.c` |
 
 > 机器可读清单见 [manifest.yaml](manifest.yaml)。
 
@@ -61,4 +63,4 @@ make -C /path/to/aegean selftest
 ## 4. 明确不支持的边界（避免误用）
 
 - **不支持修改内核源码或使用任何 eBPF 接口**（如 `ndo_bpf` 驱动 pre-`skb` XDP、`LWTUNNEL_ENCAP_BPF`、`bpf_map`、`sched_ext`、官方全量 `security_add_hooks` LSM 等）。
-- **尚未实现的后续阶段模块**：通用 `trace`/`ftrace`/`kprobe`/`perf`/`uprobe`、容器 `cgroup`/`fsnotify`、主线子系统 `struct_ops`、`uring_cmd`、`page_fault` 尚未合入本仓库，开发前请以本索引与 `include/aegean.h` 为准。
+- **尚未实现的后续阶段模块**：容器 `cgroup`/`fsnotify` 安全层（Phase 4）、主线子系统 `struct_ops` 与 `uring_cmd`/`page_fault` 超集（Phase 5）尚未合入本仓库，开发前请以本索引与 `include/aegean.h` 为准。
