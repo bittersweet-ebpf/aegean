@@ -1,0 +1,82 @@
+version: 1
+mechanism_layer: aegean
+header_root: include/aegean.h
+symvers: build/core/Module.symvers
+status_file: /sys/kernel/debug/aegean/status
+
+modules:
+  - name: dgram
+    hook_type: AEGEAN_HOOK_SOCK_DGRAM
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/dgram.md
+    reference: tests/selftest.c
+    replaces_ebpf:
+      - XDP (L4 UDP datagram offload & 1-to-N fan-out)
+      - SK_SKB (UDP)
+      - SOCKET_FILTER (UDP port)
+    callbacks:
+      on_rx:
+        context: softirq + rcu_read_lock
+        sleepable: false
+        multi_cpu_concurrent: true
+      on_tx:
+        context: process + rcu_read_lock
+        sleepable: false
+        multi_cpu_concurrent: true
+    limits:
+      tx_copy_max_bytes: 2048
+      existing_sock_scan_max: 256
+      ip_family: IPv4_only
+      netns: init_net_only
+
+  - name: stream
+    hook_type: AEGEAN_HOOK_SOCK_STREAM
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/stream.md
+    reference: tests/selftest.c
+    replaces_ebpf:
+      - SK_SKB (TCP)
+      - SK_MSG (TCP observer)
+    callbacks:
+      on_rx:
+        context: softirq_or_kworker + local_bh_disable + rcu_read_lock
+        sleepable: false
+        per_conn_serialized: true
+        cross_conn_concurrent: true
+      on_tx:
+        context: process + rcu_read_lock
+        sleepable: false
+        multi_cpu_concurrent: true
+    limits:
+      rx_peek_max_bytes: 8192
+      inline_reply_bytes: 2048
+      tx_copy_max_bytes: 8192
+      ip_family: IPv4_and_IPv6
+      existing_conns: new_accept_only
+
+  - name: mem
+    api_prefix: aegean_mem_
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/mem.md
+    reference: tests/selftest.c
+    replaces_ebpf:
+      - BPF_MAP_TYPE_ARRAY
+      - BPF_MAP_TYPE_HASH
+      - BPF_MAP_TYPE_LRU_HASH
+    apis:
+      aegean_mem_acquire:
+        context: process_only
+        sleepable: true
+        error_return: NULL
+      aegean_mem_put:
+        context: process_only
+        sleepable: true
+      aegean_mem_destroy:
+        context: process_only
+        sleepable: true
+    backing: vzalloc_kernel_only
+    dma_capable: false
+    userspace_mmap: false
