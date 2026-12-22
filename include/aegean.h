@@ -5,12 +5,17 @@
  * Public narrow contract exported by aegean.ko. The header is application
  * neutral and 100% independent of eBPF: hook slots with RCU multi-policy
  * priority chains, hot-replace, scope filtering, managed async timer/wq,
- * and named persistent memory.
+ * zero-copy mmap persistent memory, per-CPU slab, lockless bidirectional
+ * ringbuf, generic object local storage, stack trace helpers, /dev/aegean_ctl
+ * control handlers, and seq_file iterators.
  */
 #ifndef _AEGEAN_H_
 #define _AEGEAN_H_
 
 #include <linux/types.h>
+#include "aegean_uapi.h"
+
+struct seq_file;
 
 /* ==================== 1. UDP datagram hook ==================== */
 
@@ -165,10 +170,6 @@ struct aegean_handle;
 
 /*
  * Register a policy entry into a slot.
- * - If slot_name does not exist: creates slot and attaches its backend.
- * - If slot_name exists with matching type/target:
- *     * same entry_name (default slot_name) + !EXCL: atomic RCU hot-replace.
- *     * new entry_name: inserts into the slot's priority chain (up to 16).
  * Returns ERR_PTR(-errno) on failure (check with IS_ERR()).
  */
 struct aegean_handle *aegean_hook_register(const struct aegean_hook_desc *desc);
@@ -180,26 +181,121 @@ struct aegean_handle *aegean_hook_register(const struct aegean_hook_desc *desc);
  */
 void aegean_hook_unregister(struct aegean_handle *h);
 
-/* ==================== 4. Named persistent memory ==================== */
+/* ==================== 4. Named persistent memory (mmap-able) ==================== */
 
 /*
- * Acquire a named zero-initialized region owned by aegean.ko. Matching name,
- * size, and layout_ver reconnects to existing contents after plugin reload.
- * Returns NULL on failure (not ERR_PTR). Sleepable process context only.
+ * Acquire a named zero-initialized vmalloc_user region owned by aegean.ko.
+ * Matching name, size, and layout_ver reconnects to existing contents after
+ * plugin reload. Userspace may zero-copy mmap this region via /dev/aegean_ctl
+ * (AEGEAN_CTL_OPEN_MEM). Returns NULL on failure (not ERR_PTR). Process ctx.
  */
 void *aegean_mem_acquire(const char *name, size_t size, u32 layout_ver,
 			 bool *reused);
 void  aegean_mem_put(void *addr);
 int   aegean_mem_destroy(const char *name);
 
-/* ==================== 5. Managed async timers & workqueue ==================== */
+/* ==================== 5. Softirq-safe per-CPU slab ==================== */
+
+struct aegean_slab;
+
+/*
+ * Create a bounded softirq-safe object pool with per-CPU lockless fast-path
+ * freelists. pcpu_cache == 0 uses a sensible default (32). Process ctx only.
+ * Returns ERR_PTR(-errno) on failure.
+ */
+struct aegean_slab *aegean_slab_create(const char *name, size_t obj_size,
+				       u32 max_objs, u32 pcpu_cache);
+/* Safe in softirq / hardirq / process context; never sleeps; NULL when full. */
+void *aegean_slab_alloc(struct aegean_slab *slab);
+void  aegean_slab_free(struct aegean_slab *slab, void *obj);
+/* Process context only. */
+void  aegean_slab_destroy(struct aegean_slab *slab);
+
+/* ==================== 6. Bidirectional zero-copy RingBuf ==================== */
+
+/* Submit flags (aegean_rb_submit) */
+#define AEGEAN_RB_F_AUTO_WAKEUP		0x00U	/* Wake poll/epoll if ring was empty */
+#define AEGEAN_RB_F_FORCE_WAKEUP	0x01U	/* Always wake poll/epoll waiters */
+#define AEGEAN_RB_F_NO_WAKEUP		0x02U	/* Suppress wakeup (batching) */
+
+struct aegean_ringbuf;
+
+/*
+ * Create a named zero-copy ring buffer (direction: AEGEAN_RB_K2U or AEGEAN_RB_U2K).
+ * data_size must be a power of 2 in [PAGE_SIZE, 64MB]. Userspace opens it via
+ * /dev/aegean_ctl (AEGEAN_CTL_OPEN_RINGBUF) for mmap + poll/epoll.
+ * Returns ERR_PTR(-errno) on failure. Process ctx only.
+ */
+struct aegean_ringbuf *aegean_rb_create(const char *name, u32 data_size,
+					u32 direction);
+
+/* Kernel producer -> User consumer (AEGEAN_RB_K2U). Safe in softirq/process. */
+int  aegean_rb_submit(struct aegean_ringbuf *rb, const void *data, u32 len,
+		      u32 flags);
+
+/* User producer -> Kernel consumer (AEGEAN_RB_U2K). Safe in softirq/process. */
+typedef void (*aegean_rb_consume_fn)(const void *data, u32 len, void *ctx);
+int  aegean_rb_consume(struct aegean_ringbuf *rb, aegean_rb_consume_fn fn,
+		       void *ctx, u32 max_records);
+
+/* Detach name and drop plugin reference (memory frees after last user FD closes). */
+void aegean_rb_destroy(struct aegean_ringbuf *rb);
+
+/* ==================== 7. Generic object local storage ==================== */
+
+enum aegean_obj_type {
+	AEGEAN_OBJ_TASK = 1,	/* key: struct task_struct * (cleaned on task free) */
+	AEGEAN_OBJ_SK,		/* key: struct sock *        (cleaned on __sk_destruct) */
+	AEGEAN_OBJ_INODE,	/* key: struct inode *       (cleaned on destroy_inode) */
+	AEGEAN_OBJ_CGRP,	/* key: struct cgroup *      (cleaned on cgroup destroy) */
+	AEGEAN_OBJ_TYPE_MAX,
+};
+
+struct aegean_obj_storage;
+
+/* Optional destructor called before freeing a value (may run in atomic/RCU ctx!) */
+typedef void (*aegean_obj_dtor_fn)(void *val, void *priv);
+
+/*
+ * Create a per-object local storage table backed by rhashtable with automatic
+ * kernel object destruction cleanup. max_entries == 0 means unbounded.
+ * Returns ERR_PTR(-errno) on failure. Process ctx only.
+ */
+struct aegean_obj_storage *
+aegean_obj_storage_create(const char *name, enum aegean_obj_type type,
+			  size_t value_size, u32 max_entries,
+			  aegean_obj_dtor_fn dtor, void *dtor_priv);
+
+/*
+ * Lookup (or atomically allocate zero-initialized value if create == true).
+ * Safe in softirq and process ctx. Caller MUST hold rcu_read_lock() while
+ * dereferencing the returned pointer! Returns NULL if not found / OOM / full.
+ */
+void *aegean_obj_storage_get(struct aegean_obj_storage *st,
+			     const void *obj_ptr, bool create);
+
+/* Remove entry for obj_ptr (0 on success, -ENOENT if absent). Softirq/process safe. */
+int   aegean_obj_storage_del(struct aegean_obj_storage *st,
+			     const void *obj_ptr);
+
+/* Destroy storage, purge all remaining entries, and unhook destructor. Process ctx. */
+void  aegean_obj_storage_destroy(struct aegean_obj_storage *st);
+
+/* ==================== 8. Stack trace helpers ==================== */
+
+/* Capture kernel stack trace (wraps stack_trace_save). Softirq/process safe. */
+u32 aegean_stack_trace_kernel(unsigned long *entries, u32 max_entries, u32 skip);
+
+/* Capture current task's user FP stack trace via nofault copy. Softirq/process safe. */
+u32 aegean_stack_trace_user(unsigned long *entries, u32 max_entries);
+
+/* ==================== 9. Managed async timers & workqueue ==================== */
 
 enum aegean_timer_act {
 	AEGEAN_TIMER_NORESTART = 0,	/* One-shot: stop after this callback */
 	AEGEAN_TIMER_RESTART,		/* Periodic: re-arm after interval_ns */
 };
 
-/* Timer flags */
 #define AEGEAN_TIMER_F_SOFTIRQ		0x00U	/* Default: run in hrtimer softirq */
 #define AEGEAN_TIMER_F_SLEEPABLE	0x01U	/* Dispatch to sleepable workqueue */
 
@@ -208,31 +304,14 @@ struct aegean_timer;
 typedef enum aegean_timer_act (*aegean_timer_fn)(struct aegean_timer *timer,
 						 void *priv);
 
-/*
- * Create a managed timer. If owner != NULL, aegean_hook_unregister(owner)
- * automatically stops and drains this timer before returning. Caller must
- * still call aegean_timer_destroy() to free the handle (before or after
- * unregistering owner). Returns ERR_PTR(-errno) on failure. Process context.
- */
 struct aegean_timer *aegean_timer_create(struct aegean_handle *owner,
 					 aegean_timer_fn fn,
 					 void *priv, u32 flags);
-
-/*
- * Arm or re-arm timer to fire after delay_ns; if fn returns
- * AEGEAN_TIMER_RESTART, subsequent firings use interval_ns (must be > 0 if
- * restarting). Safe to call from softirq or process context.
- */
 int  aegean_timer_start(struct aegean_timer *timer, u64 delay_ns,
 			u64 interval_ns);
-
-/* Stop and wait for any running callback; timer may be restarted later. Process ctx. */
 void aegean_timer_stop(struct aegean_timer *timer);
-
-/* Permanently stop, drain, detach from owner, and free timer. Process ctx. */
 void aegean_timer_destroy(struct aegean_timer *timer);
 
-/* Workqueue flags */
 #define AEGEAN_WQ_F_NORMAL		0x00U	/* Standard sleepable workqueue */
 #define AEGEAN_WQ_F_HIGHPRI		0x01U	/* High-priority sleepable workqueue */
 
@@ -240,25 +319,54 @@ struct aegean_work;
 
 typedef void (*aegean_work_fn)(struct aegean_work *work, void *priv);
 
-/*
- * Create a managed sleepable work item (optionally bound to owner handle).
- * Returns ERR_PTR(-errno) on failure. Process context only.
- */
 struct aegean_work *aegean_work_create(struct aegean_handle *owner,
 				       aegean_work_fn fn,
 				       void *priv, u32 flags);
-
-/*
- * Schedule work item. Safe from softirq or process context.
- * Returns: 0 if newly queued, 1 if already pending, -ESHUTDOWN if stopping.
- */
 int  aegean_work_schedule(struct aegean_work *work);
 int  aegean_work_schedule_on(struct aegean_work *work, int cpu);
-
-/* Wait for any pending/running invocation to finish. Process context only. */
 void aegean_work_flush(struct aegean_work *work);
-
-/* Permanently stop, drain, detach from owner, and free work item. Process ctx. */
 void aegean_work_destroy(struct aegean_work *work);
+
+/* ==================== 10. Control handlers (/dev/aegean_ctl) ==================== */
+
+struct aegean_ctl_handle;
+
+/*
+ * Sleepable process-context callback invoked by userspace ioctl(AEGEAN_CTL_CALL)
+ * (equivalent to BPF_PROG_TYPE_SYSCALL). *out_len holds capacity on entry and
+ * should be set to bytes written on return.
+ */
+typedef int (*aegean_ctl_fn)(const void *in_buf, size_t in_len,
+			     void *out_buf, size_t *out_len,
+			     void *priv);
+
+struct aegean_ctl_handle *aegean_ctl_register(const char *name,
+					      aegean_ctl_fn fn,
+					      void *priv);
+void aegean_ctl_unregister(struct aegean_ctl_handle *h);
+
+/* ==================== 11. Kernel object iterators (/proc/aegean/iter) ==================== */
+
+struct aegean_iter_handle;
+
+struct aegean_iter_ops {
+	void *(*start)(struct seq_file *m, loff_t *pos, void *priv);
+	void *(*next)(struct seq_file *m, void *v, loff_t *pos, void *priv);
+	void  (*stop)(struct seq_file *m, void *v, void *priv);
+	int   (*show)(struct seq_file *m, void *v, void *priv);
+};
+
+/* Register a seq_file iterator at /proc/aegean/iter/<name>. Process ctx only. */
+struct aegean_iter_handle *
+aegean_iter_register(const char *name, const struct aegean_iter_ops *ops,
+		     void *priv);
+
+/* Register a single-shot iterator at /proc/aegean/iter/<name>. Process ctx only. */
+struct aegean_iter_handle *
+aegean_iter_register_single(const char *name,
+			    int (*show)(struct seq_file *m, void *priv),
+			    void *priv);
+
+void aegean_iter_unregister(struct aegean_iter_handle *h);
 
 #endif /* _AEGEAN_H_ */

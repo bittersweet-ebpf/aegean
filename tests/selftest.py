@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """End-to-end mechanism-layer selftest for aegean.ko."""
+import ctypes
+import fcntl
+import mmap
 import os
 import re
+import select
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -11,6 +17,9 @@ import time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CORE_KO = os.path.join(ROOT, "build", "core", "aegean.ko")
 TEST_KO = os.path.join(ROOT, "build", "tests", "selftest.ko")
+CTL_CLI = os.path.join(ROOT, "tools", "aegeanctl.py")
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import aegeanctl as ctl  # noqa: E402
 DGRAM_PORT = 19998
 STREAM_PORT = 19999
 
@@ -161,6 +170,183 @@ def udp_recv_n(payload, n, timeout=2.0):
     return got
 
 
+def ctl_call(ctl_fd, handler, payload=b"", out_cap=1024):
+    in_buf = ctypes.create_string_buffer(payload, max(1, len(payload)))
+    out_buf = ctypes.create_string_buffer(out_cap)
+    req = ctl.AegeanCtlCall()
+    req.name = handler.encode()[: ctl.NAME_MAX - 1]
+    req.in_ptr = ctypes.addressof(in_buf) if payload else 0
+    req.in_len = len(payload)
+    req.out_ptr = ctypes.addressof(out_buf)
+    req.out_len = out_cap
+    fcntl.ioctl(ctl_fd, ctl.AEGEAN_CTL_CALL, req)
+    assert req.retval == 0, f"ctl_call({handler}) retval={req.retval}"
+    return out_buf.raw[: req.out_len].decode("utf-8")
+
+
+def run_phase1_userspace_tests():
+    ctl_fd = os.open(ctl.DEV_PATH, os.O_RDWR)
+    try:
+        # 1. Zero-copy mem mmap (read magic & write sentinel visible in kernel)
+        mreq = ctl.AegeanCtlOpenMem()
+        mreq.name = b"selftest_state"
+        fcntl.ioctl(ctl_fd, ctl.AEGEAN_CTL_OPEN_MEM, mreq)
+        assert mreq.fd >= 0 and mreq.map_size >= 4096
+        try:
+            with mmap.mmap(mreq.fd, mreq.map_size, mmap.MAP_SHARED,
+                           mmap.PROT_READ | mmap.PROT_WRITE) as mm:
+                magic, load_cnt, sentinel = struct.unpack_from("<QQQ", mm, 0)
+                assert magic == 0xAE6EA400CAFEBABE, f"bad mmap magic: {magic:#x}"
+                struct.pack_into("<Q", mm, 16, 0x1122334455667788)
+        finally:
+            os.close(mreq.fd)
+
+        # 2. K2U RingBuf: epoll wakeup + multi-wrap throughput (2500 records across 64KB ring)
+        rreq = ctl.AegeanCtlOpenRb()
+        rreq.name = b"selftest_rb_k2u"
+        fcntl.ioctl(ctl_fd, ctl.AEGEAN_CTL_OPEN_RINGBUF, rreq)
+        rb_fd = rreq.fd
+        assert rb_fd >= 0 and rreq.direction == 1 and rreq.data_size == 65536
+        data_size = rreq.data_size
+        mask = data_size - 1
+        page_sz = mmap.PAGESIZE
+        try:
+            with mmap.mmap(rb_fd, rreq.map_size, mmap.MAP_SHARED,
+                           mmap.PROT_READ | mmap.PROT_WRITE) as rmm:
+                rb_magic, rb_ver = struct.unpack_from("<II", rmm, 0)
+                assert rb_magic == 0xAE6E0101 and rb_ver == 1
+
+                ep = select.epoll()
+                ep.register(rb_fd, select.EPOLLIN)
+
+                got_seqs = []
+                total_records = 2500
+                batch = 250
+                t0 = time.monotonic()
+                for start in range(0, total_records, batch):
+                    res = ctl_call(ctl_fd, "selftest_rb_ctl",
+                                   f"BURST:{start}:{batch}".encode())
+                    assert res == f"sent={batch}", f"burst failed: {res}"
+
+                    evts = ep.poll(1.0)
+                    assert evts and (evts[0][1] & select.EPOLLIN), "epoll did not wake up"
+
+                    prod_pos = struct.unpack_from("<Q", rmm, 64)[0]
+                    cons_pos = struct.unpack_from("<Q", rmm, 128)[0]
+                    while cons_pos < prod_pos:
+                        off = cons_pos & mask
+                        rec_len, rec_flags = struct.unpack_from("<II", rmm, page_sz + off)
+                        rec_sz = (8 + rec_len + 7) & ~7
+                        if not (rec_flags & 1):
+                            seq, pad = struct.unpack_from("<II", rmm, page_sz + off + 8)
+                            assert pad == 0x5A5A5A5A
+                            got_seqs.append(seq)
+                        cons_pos += rec_sz
+                    struct.pack_into("<Q", rmm, 128, cons_pos)
+                dt = time.monotonic() - t0
+                ep.close()
+
+                drops = struct.unpack_from("<Q", rmm, 72)[0]
+                assert drops == 0, f"unexpected K2U drops: {drops}"
+                assert got_seqs == list(range(total_records)), (
+                    f"K2U sequence mismatch: len={len(got_seqs)}"
+                )
+                print(
+                    f"      OK: K2U ringbuf epoll+wrap ({total_records} recs, "
+                    f"0 drops, {total_records / max(dt, 1e-6):.0f} rec/s)"
+                )
+        finally:
+            os.close(rb_fd)
+
+        # 3. U2K RingBuf: userspace writes 500 records -> kernel drains & checksums
+        ureq = ctl.AegeanCtlOpenRb()
+        ureq.name = b"selftest_rb_u2k"
+        fcntl.ioctl(ctl_fd, ctl.AEGEAN_CTL_OPEN_RINGBUF, ureq)
+        ufd = ureq.fd
+        assert ufd >= 0 and ureq.direction == 2 and ureq.data_size == 65536
+        try:
+            with mmap.mmap(ufd, ureq.map_size, mmap.MAP_SHARED,
+                           mmap.PROT_READ | mmap.PROT_WRITE) as umm:
+                prod_pos = struct.unpack_from("<Q", umm, 64)[0]
+                u_mask = ureq.data_size - 1
+                expected_sum = 0
+                for v in range(1, 501):
+                    rec_sz = 16  # 8B hdr + 4B payload aligned to 8
+                    off = prod_pos & u_mask
+                    rem = ureq.data_size - off
+                    if rem < rec_sz:
+                        struct.pack_into("<II", umm, page_sz + off, rem - 8, 1)
+                        prod_pos += rem
+                        off = 0
+                    struct.pack_into("<III", umm, page_sz + off, 4, 0, v)
+                    prod_pos += rec_sz
+                    expected_sum += v
+                struct.pack_into("<Q", umm, 64, prod_pos)
+                fcntl.ioctl(ufd, ctl.AEGEAN_RB_NOTIFY)
+
+            ures = ctl_call(ctl_fd, "selftest_rb_ctl", b"DRAIN_U2K")
+            assert ures == f"consumed=500 sum={expected_sum}", f"U2K mismatch: {ures}"
+            print(f"      OK: U2K ringbuf drained ({ures})")
+        finally:
+            os.close(ufd)
+
+        # 4. Object local storage automatic destructor on task exit (anti-leak)
+        child_script = (
+            f"import sys, os; sys.path.insert(0, {os.path.join(ROOT, 'tools')!r}); "
+            "import aegeanctl as c, ctypes, fcntl; "
+            "fd = os.open('/dev/aegean_ctl', os.O_RDWR); "
+            "ib = ctypes.create_string_buffer(b'TAG_TASK'); "
+            "ob = ctypes.create_string_buffer(128); "
+            "r = c.AegeanCtlCall(name=b'selftest_rb_ctl', in_ptr=ctypes.addressof(ib), "
+            "in_len=8, out_ptr=ctypes.addressof(ob), out_len=128); "
+            "fcntl.ioctl(fd, c.AEGEAN_CTL_CALL, r); "
+            "assert r.retval == 0; os.close(fd)"
+        )
+        run([sys.executable, "-c", child_script])
+        time.sleep(0.08)  # allow sched_process_free + RCU callback
+
+        chk = ctl_call(ctl_fd, "selftest_rb_ctl", b"CHECK_ALL")
+        m = re.match(r"sentinel=([0-9a-f]+) task_dtors=(\d+) kstack=(\d+) ustack=(\d+)", chk)
+        assert m, f"bad CHECK_ALL output: {chk}"
+        assert m.group(1) == "1122334455667788", f"mmap sentinel not seen by kernel: {chk}"
+        assert int(m.group(2)) >= 1, f"task obj_storage dtor did not fire on exit: {chk}"
+        assert int(m.group(3)) >= 2, f"kernel stack trace empty: {chk}"
+        print(f"      OK: mem mmap + obj_storage auto-purge + stack_trace ({chk})")
+
+        # 5. aegean_iter (/proc/aegean/iter) + aegeanctl CLI verification
+        for builtin in ("slots", "tasks", "selftest_custom"):
+            p = os.path.join("/proc/aegean/iter", builtin)
+            assert os.path.exists(p), f"missing iterator {p}"
+        custom_txt = open("/proc/aegean/iter/selftest_custom", encoding="utf-8").read()
+        assert "AEGEAN_ITER_OK" in custom_txt, custom_txt
+        cli_status = run([sys.executable, CTL_CLI, "status"]).stdout
+        assert "Aegean UAPI v1:" in cli_status and "ringbufs=2" in cli_status, cli_status
+        cli_echo = run([sys.executable, CTL_CLI, "call", "selftest_echo", "hi_aegean"]).stdout
+        assert "ECHO:hi_aegean" in cli_echo, cli_echo
+        cli_slots = run([sys.executable, CTL_CLI, "slots"]).stdout
+        assert "selftest_dgram" in cli_slots, cli_slots
+        print("      OK: /proc/aegean/iter + aegeanctl CLI passed")
+
+        # 6. FD-bound auto-detach on kill -9 (bpf_link FD equivalent)
+        assert udp_exchange(b"PING") == b"PONG"
+        proc = subprocess.Popen(
+            [sys.executable, CTL_CLI, "link", "selftest_dgram"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            universal_newlines=True,
+        )
+        ready_line = proc.stdout.readline().strip()
+        assert ready_line.startswith("LINK_READY"), f"link helper failed: {ready_line}"
+        assert udp_exchange(b"PING") == b"PONG"
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=3)
+        # Immediately after kill -9, kernel must have detached selftest_dgram
+        assert udp_exchange(b"PING") == b"SLOW:PING", "kill -9 did not auto-detach slot!"
+        print("      OK: kill -9 FD-bound auto-detach verified")
+    finally:
+        os.close(ctl_fd)
+
+
 def main():
     if os.geteuid() != 0:
         os.execvp("sudo", ["sudo", sys.executable] + sys.argv)
@@ -172,17 +358,17 @@ def main():
         rmmod_if_loaded("aegean")
         run("dmesg -C", check=False)
 
-        print("[1/8] Loading aegean.ko ...")
+        print("[1/9] Loading aegean.ko ...")
         run(f"insmod {CORE_KO}")
         assert lsmod_has("aegean")
         status = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "SOCK_DGRAM + SOCK_STREAM" in status, status
 
-        print("[2/8] Starting dummy UDP/TCP servers bound before plugin load ...")
+        print("[2/9] Starting dummy UDP/TCP servers bound before plugin load ...")
         udp_srv = DummyUDPServer(DGRAM_PORT)
         tcp_srv = DummyTCPServer(STREAM_PORT)
 
-        print("[3/8] Loading selftest.ko (v1) ...")
+        print("[3/9] Loading selftest.ko (v1) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
 
         print("      Testing SOCK_DGRAM PASS / REPLY / DROP / 1-to-N emit ...")
@@ -238,7 +424,7 @@ def main():
         assert recv_exact_lines(c, 1) == ["FAST_OK"]
         print("      OK: stream verdicts and pipelining passed")
 
-        print("[4/8] Unloading selftest while UDP socket and TCP connection stay open ...")
+        print("[4/9] Unloading selftest while UDP socket and TCP connection stay open ...")
         run("rmmod selftest")
         assert udp_exchange(b"PING") == b"SLOW:PING"
         c.sendall(b"AFTER_UNLOAD\n")
@@ -249,7 +435,7 @@ def main():
         dbg = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "selftest_state" in dbg, f"persistent mem missing:\n{dbg}"
 
-        print("[5/8] Reloading selftest (mem reuse + hot-swap + stress) ...")
+        print("[5/9] Reloading selftest (mem reuse + hot-swap + stress) ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_hotswap=1 stress_iters=100 destroy_mem_on_exit=1"
@@ -286,7 +472,7 @@ def main():
             f"unexpected stream counters: tx={stream_tx} v2={stream_v2}"
         )
 
-        print("[6/8] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
+        print("[6/9] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
         late = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         late.bind(("127.0.0.1", DGRAM_PORT + 10))
@@ -299,7 +485,7 @@ def main():
         print("      OK: late UDP bind intercepted")
         run("rmmod selftest")
 
-        print("[7/8] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
+        print("[7/9] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_phase0=1 destroy_mem_on_exit=1"
@@ -330,12 +516,21 @@ def main():
         assert "phase0 async+excl passed" in p0_log, f"phase0 async+excl check missing:\n{p0_log}"
         print("      OK: multi-policy chains, scope filter, EXCL, and timer/wq drain passed")
 
-        print("[8/8] Unloading aegean.ko and checking dmesg ...")
+        print("[8/9] Testing Phase 1: mem mmap, slab, bidirectional ringbuf, obj_storage, iter & kill -9 FD link ...")
+        run("rmmod selftest")
+        run(
+            f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
+            f"test_phase1=1 destroy_mem_on_exit=1"
+        )
+        run_phase1_userspace_tests()
+
+        print("[9/9] Unloading aegean.ko and checking dmesg ...")
         run("rmmod selftest")
         status_after = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "active_timers=0" in status_after and "active_works=0" in status_after, (
             f"async leak detected:\n{status_after}"
         )
+        assert "active_fd_links=0" in status_after, f"fd link leak:\n{status_after}"
         run("rmmod aegean")
         full_log = run("dmesg").stdout
         for bad in ("BUG:", "WARNING:", "Call Trace:", "KASAN:", "general protection fault"):

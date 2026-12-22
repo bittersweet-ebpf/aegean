@@ -16,6 +16,10 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/percpu.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 
 #include "aegean.h"
@@ -44,9 +48,14 @@ static int test_phase0;
 module_param(test_phase0, int, 0444);
 MODULE_PARM_DESC(test_phase0, "If non-zero, enable Phase 0 chain, scope, and async tests");
 
+static int test_phase1;
+module_param(test_phase1, int, 0444);
+MODULE_PARM_DESC(test_phase1, "If non-zero, enable Phase 1 state & ctl plane tests");
+
 struct selftest_state {
 	u64 magic;
 	u64 load_count;
+	u64 mmap_sentinel;
 	atomic64_t dgram_rx_reply;
 	atomic64_t dgram_rx_drop;
 	atomic64_t dgram_rx_pass;
@@ -79,6 +88,19 @@ static atomic64_t p0_timer_soft_fires  = ATOMIC64_INIT(0);
 static atomic64_t p0_timer_sleep_fires = ATOMIC64_INIT(0);
 static atomic64_t p0_work_norm_runs    = ATOMIC64_INIT(0);
 static atomic64_t p0_work_hi_runs      = ATOMIC64_INIT(0);
+
+/* Phase 1 state & control plane test handles */
+static struct aegean_slab        *g_p1_slab;
+static struct aegean_ringbuf     *g_p1_rb_k2u;
+static struct aegean_ringbuf     *g_p1_rb_u2k;
+static struct aegean_obj_storage *g_p1_task_store;
+static struct aegean_obj_storage *g_p1_sk_store;
+static struct aegean_ctl_handle  *g_p1_ctl_echo;
+static struct aegean_ctl_handle  *g_p1_ctl_rb;
+static struct aegean_iter_handle *g_p1_iter;
+static atomic64_t p1_task_dtor_calls = ATOMIC64_INIT(0);
+static atomic64_t p1_u2k_consumed    = ATOMIC64_INIT(0);
+static atomic64_t p1_u2k_sum         = ATOMIC64_INIT(0);
 
 static DEFINE_PER_CPU(char[64], st_dgram_reply);
 static DEFINE_PER_CPU(char[64], st_stream_reply);
@@ -453,6 +475,271 @@ out:
 	return err;
 }
 
+/* ==================== Phase 1 state & ctl test callbacks ==================== */
+
+static void p1_task_dtor(void *val, void *priv)
+{
+	atomic64_inc(&p1_task_dtor_calls);
+}
+
+static void p1_u2k_consumer(const void *data, u32 len, void *ctx)
+{
+	if (len >= sizeof(u32)) {
+		u32 v = *(const u32 *)data;
+
+		atomic64_inc(&p1_u2k_consumed);
+		atomic64_add(v, &p1_u2k_sum);
+	}
+}
+
+static int p1_ctl_echo_fn(const void *in_buf, size_t in_len,
+			  void *out_buf, size_t *out_len, void *priv)
+{
+	char tmp[256];
+	int n;
+
+	n = scnprintf(tmp, sizeof(tmp), "ECHO:%.*s",
+		      (int)min_t(size_t, in_len, 128),
+		      in_buf ? (const char *)in_buf : "");
+	if (out_buf && *out_len > 0) {
+		size_t cp = min_t(size_t, (size_t)n, *out_len);
+
+		memcpy(out_buf, tmp, cp);
+		*out_len = cp;
+	} else {
+		*out_len = 0;
+	}
+	return 0;
+}
+
+static int p1_ctl_rb_fn(const void *in_buf, size_t in_len,
+			void *out_buf, size_t *out_len, void *priv)
+{
+	char cmd[128];
+	char resp[192];
+	int n = 0;
+
+	if (!in_buf || in_len == 0)
+		return -EINVAL;
+	strscpy(cmd, in_buf, min_t(size_t, sizeof(cmd), in_len + 1));
+
+	if (strncmp(cmd, "BURST:", 6) == 0) {
+		u32 start = 0, count = 0, i, ok = 0;
+
+		if (sscanf(cmd + 6, "%u:%u", &start, &count) != 2)
+			return -EINVAL;
+
+		for (i = 0; i < count; i++) {
+			struct {
+				u32 seq;
+				u32 pad;
+				char tag[16];
+			} rec = {
+				.seq = start + i,
+				.pad = 0x5A5A5A5A,
+				.tag = "AEGEAN_RB_EVENT",
+			};
+			u32 fl = (i + 1 == count) ? AEGEAN_RB_F_FORCE_WAKEUP :
+						    AEGEAN_RB_F_AUTO_WAKEUP;
+
+			if (aegean_rb_submit(g_p1_rb_k2u, &rec,
+					     sizeof(rec), fl) == 0)
+				ok++;
+		}
+		n = scnprintf(resp, sizeof(resp), "sent=%u", ok);
+	} else if (strcmp(cmd, "DRAIN_U2K") == 0) {
+		int c = aegean_rb_consume(g_p1_rb_u2k, p1_u2k_consumer,
+					  NULL, 0);
+		if (c < 0)
+			return c;
+		n = scnprintf(resp, sizeof(resp), "consumed=%lld sum=%lld",
+			      atomic64_read(&p1_u2k_consumed),
+			      atomic64_read(&p1_u2k_sum));
+	} else if (strcmp(cmd, "TAG_TASK") == 0) {
+		u64 *slot_val;
+		u64 found = 0;
+
+		rcu_read_lock();
+		slot_val = aegean_obj_storage_get(g_p1_task_store, current,
+						  true);
+		if (slot_val) {
+			*slot_val = (u64)current->pid;
+			slot_val = aegean_obj_storage_get(g_p1_task_store,
+							  current, false);
+			if (slot_val)
+				found = *slot_val;
+		}
+		rcu_read_unlock();
+		if (found != (u64)current->pid)
+			return -EIO;
+		n = scnprintf(resp, sizeof(resp), "tagged=%llu", found);
+	} else if (strcmp(cmd, "CHECK_ALL") == 0) {
+		unsigned long ktrace[8], utrace[8];
+		u32 knr = aegean_stack_trace_kernel(ktrace, ARRAY_SIZE(ktrace), 0);
+		u32 unr = aegean_stack_trace_user(utrace, ARRAY_SIZE(utrace));
+
+		n = scnprintf(resp, sizeof(resp),
+			      "sentinel=%llx task_dtors=%lld kstack=%u ustack=%u",
+			      READ_ONCE(g_state->mmap_sentinel),
+			      atomic64_read(&p1_task_dtor_calls), knr, unr);
+	} else {
+		return -EINVAL;
+	}
+
+	if (out_buf && *out_len > 0) {
+		size_t cp = min_t(size_t, (size_t)n, *out_len);
+
+		memcpy(out_buf, resp, cp);
+		*out_len = cp;
+	} else {
+		*out_len = 0;
+	}
+	return 0;
+}
+
+static int p1_iter_show(struct seq_file *m, void *priv)
+{
+	seq_printf(m, "AEGEAN_ITER_OK task_dtors=%lld u2k_consumed=%lld\n",
+		   atomic64_read(&p1_task_dtor_calls),
+		   atomic64_read(&p1_u2k_consumed));
+	return 0;
+}
+
+static int run_phase1_slab_check(void)
+{
+	void **ptrs;
+	int i, err = 0;
+
+	ptrs = kcalloc(128, sizeof(*ptrs), GFP_KERNEL);
+	if (!ptrs)
+		return -ENOMEM;
+
+	for (i = 0; i < 128; i++) {
+		ptrs[i] = aegean_slab_alloc(g_p1_slab);
+		if (!ptrs[i]) {
+			pr_err("phase1: slab alloc failed at %d\n", i);
+			err = -ENOMEM;
+			break;
+		}
+		memset(ptrs[i], (u8)(i & 0xff), 64);
+	}
+	if (!err && aegean_slab_alloc(g_p1_slab) != NULL) {
+		pr_err("phase1: slab exceeded max_objs\n");
+		err = -EIO;
+	}
+	for (i = 0; i < 128; i++) {
+		if (ptrs[i])
+			aegean_slab_free(g_p1_slab, ptrs[i]);
+	}
+	kfree(ptrs);
+	if (!err)
+		pr_info("phase1 slab check passed (128/128 bounded)\n");
+	return err;
+}
+
+static void phase1_cleanup(void)
+{
+	aegean_iter_unregister(g_p1_iter);
+	g_p1_iter = NULL;
+	aegean_ctl_unregister(g_p1_ctl_rb);
+	g_p1_ctl_rb = NULL;
+	aegean_ctl_unregister(g_p1_ctl_echo);
+	g_p1_ctl_echo = NULL;
+	aegean_obj_storage_destroy(g_p1_sk_store);
+	g_p1_sk_store = NULL;
+	aegean_obj_storage_destroy(g_p1_task_store);
+	g_p1_task_store = NULL;
+	aegean_rb_destroy(g_p1_rb_u2k);
+	g_p1_rb_u2k = NULL;
+	aegean_rb_destroy(g_p1_rb_k2u);
+	g_p1_rb_k2u = NULL;
+	aegean_slab_destroy(g_p1_slab);
+	g_p1_slab = NULL;
+}
+
+static int run_phase1_init(void)
+{
+	int err;
+
+	atomic64_set(&p1_task_dtor_calls, 0);
+	atomic64_set(&p1_u2k_consumed, 0);
+	atomic64_set(&p1_u2k_sum, 0);
+
+	g_p1_slab = aegean_slab_create("selftest_slab", 64, 128, 16);
+	if (IS_ERR(g_p1_slab)) {
+		err = PTR_ERR(g_p1_slab);
+		g_p1_slab = NULL;
+		return err;
+	}
+	err = run_phase1_slab_check();
+	if (err)
+		goto err_out;
+
+	g_p1_rb_k2u = aegean_rb_create("selftest_rb_k2u", 65536, AEGEAN_RB_K2U);
+	if (IS_ERR(g_p1_rb_k2u)) {
+		err = PTR_ERR(g_p1_rb_k2u);
+		g_p1_rb_k2u = NULL;
+		goto err_out;
+	}
+
+	g_p1_rb_u2k = aegean_rb_create("selftest_rb_u2k", 65536, AEGEAN_RB_U2K);
+	if (IS_ERR(g_p1_rb_u2k)) {
+		err = PTR_ERR(g_p1_rb_u2k);
+		g_p1_rb_u2k = NULL;
+		goto err_out;
+	}
+
+	g_p1_task_store = aegean_obj_storage_create("selftest_task_obj",
+						    AEGEAN_OBJ_TASK,
+						    sizeof(u64), 1024,
+						    p1_task_dtor, NULL);
+	if (IS_ERR(g_p1_task_store)) {
+		err = PTR_ERR(g_p1_task_store);
+		g_p1_task_store = NULL;
+		goto err_out;
+	}
+
+	g_p1_sk_store = aegean_obj_storage_create("selftest_sk_obj",
+						  AEGEAN_OBJ_SK,
+						  sizeof(u64), 1024,
+						  NULL, NULL);
+	if (IS_ERR(g_p1_sk_store)) {
+		err = PTR_ERR(g_p1_sk_store);
+		g_p1_sk_store = NULL;
+		goto err_out;
+	}
+
+	g_p1_ctl_echo = aegean_ctl_register("selftest_echo", p1_ctl_echo_fn,
+					    NULL);
+	if (IS_ERR(g_p1_ctl_echo)) {
+		err = PTR_ERR(g_p1_ctl_echo);
+		g_p1_ctl_echo = NULL;
+		goto err_out;
+	}
+
+	g_p1_ctl_rb = aegean_ctl_register("selftest_rb_ctl", p1_ctl_rb_fn,
+					  NULL);
+	if (IS_ERR(g_p1_ctl_rb)) {
+		err = PTR_ERR(g_p1_ctl_rb);
+		g_p1_ctl_rb = NULL;
+		goto err_out;
+	}
+
+	g_p1_iter = aegean_iter_register_single("selftest_custom",
+						p1_iter_show, NULL);
+	if (IS_ERR(g_p1_iter)) {
+		err = PTR_ERR(g_p1_iter);
+		g_p1_iter = NULL;
+		goto err_out;
+	}
+
+	return 0;
+
+err_out:
+	phase1_cleanup();
+	return err;
+}
+
 static int run_stress_loop(int iters)
 {
 	int i;
@@ -681,6 +968,12 @@ static int __init selftest_init(void)
 			goto err_cleanup;
 	}
 
+	if (test_phase1) {
+		err = run_phase1_init();
+		if (err)
+			goto err_cleanup;
+	}
+
 	if (stress_iters > 0) {
 		err = run_stress_loop(stress_iters);
 		if (err)
@@ -688,12 +981,13 @@ static int __init selftest_init(void)
 		pr_info("stress loop passed (%d iterations)\n", stress_iters);
 	}
 
-	pr_info("loaded: reused=%d load_count=%llu dgram_port=%d stream_port=%d hotswap=%d phase0=%d\n",
+	pr_info("loaded: reused=%d load_count=%llu dgram_port=%d stream_port=%d hotswap=%d phase0=%d phase1=%d\n",
 		reused, g_state->load_count, dgram_port, stream_port,
-		test_hotswap, test_phase0);
+		test_hotswap, test_phase0, test_phase1);
 	return 0;
 
 err_cleanup:
+	phase1_cleanup();
 	aegean_hook_unregister(h_stream_high);
 	aegean_hook_unregister(h_stream);
 	aegean_hook_unregister(h_dgram_match_ns);
@@ -721,6 +1015,7 @@ static void __exit selftest_exit(void)
 		atomic64_read(&g_state->stream_tx_seen),
 		atomic64_read(&g_state->stream_v2_hits));
 
+	phase1_cleanup();
 	aegean_hook_unregister(h_stream_high);
 	aegean_hook_unregister(h_stream);
 	aegean_hook_unregister(h_dgram_match_ns);

@@ -18,7 +18,7 @@
 
 #include "aegean.h"
 
-#define AEGEAN_NAME_MAX		64
+#define AEGEAN_NAME_MAX		AEGEAN_UAPI_NAME_MAX
 
 struct aegean_slot;
 
@@ -116,9 +116,7 @@ struct aegean_handle {
 	struct aegean_active_cb *cb;
 };
 
-/*
- * Hot-path RCU chain helpers: caller must hold rcu_read_lock().
- */
+/* Hot-path RCU chain helpers: caller must hold rcu_read_lock(). */
 static inline struct aegean_cb_chain *
 aegean_slot_get_chain_rcu(struct aegean_slot *slot)
 {
@@ -172,17 +170,53 @@ int  aegean_slot_init(void);
 void aegean_slot_exit(void);
 void aegean_slot_dump(struct seq_file *m);
 void aegean_slot_put(struct aegean_slot *slot);
+u32  aegean_slot_count(void);
+u32  aegean_slot_snapshot(struct aegean_ctl_slot_info *out, u32 max_slots);
+int  aegean_slot_detach_by_name(const char *slot_name, const char *entry_name);
+int  aegean_slot_verify_entry(const char *slot_name, const char *entry_name);
 
-/* Persistent memory */
+/* Persistent memory (state/mem.c) */
 int  aegean_mem_init(void);
 void aegean_mem_exit(void);
 void aegean_mem_dump(struct seq_file *m);
+u32  aegean_mem_count(void);
+int  aegean_mem_open_fd(const char *name, struct aegean_ctl_open_mem *out);
 
-/* Managed async timers & workqueue */
+/* Per-CPU slab (state/slab.c) */
+int  aegean_slab_init(void);
+void aegean_slab_exit(void);
+void aegean_slab_dump(struct seq_file *m);
+u32  aegean_slab_count(void);
+
+/* Zero-copy ringbuf (state/ringbuf.c) */
+int  aegean_rb_init(void);
+void aegean_rb_exit(void);
+void aegean_rb_dump(struct seq_file *m);
+u32  aegean_rb_count(void);
+int  aegean_rb_open_fd(const char *name, struct aegean_ctl_open_rb *out);
+
+/* Object local storage (state/obj_storage.c) */
+int  aegean_obj_storage_init(void);
+void aegean_obj_storage_exit(void);
+void aegean_obj_storage_dump(struct seq_file *m);
+u32  aegean_obj_storage_count(void);
+
+/* Managed async timers & workqueue (async.c) */
 int  aegean_async_init(void);
 void aegean_async_exit(void);
 void aegean_async_drain_cb(struct aegean_active_cb *cb);
 void aegean_async_dump(struct seq_file *m);
+
+/* Control plane /dev/aegean_ctl (ctl.c) */
+int  aegean_ctl_init(void);
+void aegean_ctl_exit(void);
+void aegean_ctl_dump(struct seq_file *m);
+
+/* Object iterators /proc/aegean/iter (iter.c) */
+int  aegean_iter_init(void);
+void aegean_iter_exit(void);
+void aegean_iter_dump(struct seq_file *m);
+u32  aegean_iter_count(void);
 
 /* Built-in hook backends */
 int  aegean_dgram_init(void);

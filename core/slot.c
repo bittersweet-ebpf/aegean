@@ -525,6 +525,127 @@ void aegean_hook_unregister(struct aegean_handle *h)
 }
 EXPORT_SYMBOL_GPL(aegean_hook_unregister);
 
+/* ==================== Control-plane slot queries & detach ==================== */
+
+u32 aegean_slot_count(void)
+{
+	struct aegean_slot *s;
+	u32 n = 0;
+
+	mutex_lock(&slot_mutex);
+	list_for_each_entry(s, &slot_list, list)
+		n++;
+	mutex_unlock(&slot_mutex);
+	return n;
+}
+
+u32 aegean_slot_snapshot(struct aegean_ctl_slot_info *out, u32 max_slots)
+{
+	struct aegean_slot *s;
+	u32 n = 0;
+
+	if (!out || max_slots == 0)
+		return 0;
+
+	mutex_lock(&slot_mutex);
+	list_for_each_entry(s, &slot_list, list) {
+		if (n >= max_slots)
+			break;
+		memset(&out[n], 0, sizeof(out[n]));
+		strscpy(out[n].name, s->name, sizeof(out[n].name));
+		out[n].type      = (u32)s->type;
+		out[n].port      = s->port;
+		out[n].chain_len = (u16)s->entry_count;
+		out[n].calls     = aegean_slot_sum_calls(s);
+		out[n].swaps     = (u64)atomic64_read(&s->replacements);
+		n++;
+	}
+	mutex_unlock(&slot_mutex);
+	return n;
+}
+
+int aegean_slot_verify_entry(const char *slot_name, const char *entry_name)
+{
+	struct aegean_slot *slot;
+	struct aegean_active_cb *cb;
+	const char *ename;
+
+	if (!slot_name || !slot_name[0])
+		return -EINVAL;
+	ename = (entry_name && entry_name[0]) ? entry_name : slot_name;
+
+	mutex_lock(&slot_mutex);
+	slot = aegean_slot_find_locked(slot_name);
+	if (!slot) {
+		mutex_unlock(&slot_mutex);
+		return -ENOENT;
+	}
+	cb = aegean_slot_find_entry_locked(slot, ename);
+	mutex_unlock(&slot_mutex);
+	return cb ? 0 : -ENOENT;
+}
+
+/*
+ * Detach an active entry by name (used by FD-bound link release on process
+ * exit / kill -9, and by aegeanctl detach). Marks cb->superseded so the
+ * owning plugin's later aegean_hook_unregister(h) frees cb & h cleanly.
+ */
+int aegean_slot_detach_by_name(const char *slot_name, const char *entry_name)
+{
+	struct aegean_slot *slot;
+	struct aegean_active_cb *cb;
+	const char *ename;
+
+	if (!slot_name || !slot_name[0])
+		return -EINVAL;
+	ename = (entry_name && entry_name[0]) ? entry_name : slot_name;
+
+	mutex_lock(&slot_mutex);
+	slot = aegean_slot_find_locked(slot_name);
+	if (!slot) {
+		mutex_unlock(&slot_mutex);
+		return -ENOENT;
+	}
+
+	cb = aegean_slot_find_entry_locked(slot, ename);
+	if (!cb) {
+		mutex_unlock(&slot_mutex);
+		return -ENOENT;
+	}
+
+	list_del_init(&cb->node);
+	cb->superseded = true;
+	slot->entry_count--;
+
+	if (slot->entry_count == 0) {
+		aegean_slot_publish_chain_locked(slot, NULL);
+		if (slot->backend_attached) {
+			slot->ops->detach(slot);
+			slot->backend_attached = false;
+		}
+		if (!list_empty(&slot->list))
+			list_del_init(&slot->list);
+		pr_info("detached slot '%s' entry '%s' via control plane (last entry)\n",
+			slot->name, cb->entry_name);
+	} else {
+		struct aegean_cb_chain *new_chain;
+
+		new_chain = aegean_chain_alloc(slot->entry_count);
+		if (likely(new_chain)) {
+			aegean_chain_fill_locked(new_chain, slot);
+			aegean_slot_publish_chain_locked(slot, new_chain);
+		} else {
+			aegean_slot_publish_chain_locked(slot, NULL);
+		}
+		pr_info("detached entry '%s' from slot '%s' via control plane (remaining=%u)\n",
+			cb->entry_name, slot->name, slot->entry_count);
+	}
+
+	aegean_cb_kill_and_wait(cb);
+	mutex_unlock(&slot_mutex);
+	return 0;
+}
+
 /* ==================== Debugfs dump & lifecycle ==================== */
 
 void aegean_slot_dump(struct seq_file *m)

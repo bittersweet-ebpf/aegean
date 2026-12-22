@@ -5,12 +5,11 @@
 `mem` 为插件提供由 `aegean.ko` 托管的**命名、零初始化、跨插件重载持久化**的连续虚拟内存区域，用于在以下场景中保留热数据（如哈希缓存、路由表、统计计数器）：
 
 - 插件在线热替换（新旧实例通过相同 `name` + `size` + `layout_ver` 共享同一块热内存）；
-- 插件卸载重装（`rmmod ext && insmod ext`，只要 `aegean.ko` 未卸载，数据 100% 保留）。
+- 插件卸载重装（`rmmod ext && insmod ext`，只要 `aegean.ko` 未卸载，数据 100% 保留）；
+- **跨态零拷贝共享内存（对标 `BPF_MAP_TYPE_ARENA`）**：底层改用 `vmalloc_user(PAGE_ALIGN(size))`，用户态可通过 `/dev/aegean_ctl` 的 `AEGEAN_CTL_OPEN_MEM` 获取匿名 FD 并直接 `mmap(MAP_SHARED)` 读写同一物理页（无需任何系统调用拷贝）。
 
 **当前不支持的范围**：
-- 底层采用 `vzalloc()` 分配，属于**纯内核态虚拟连续内存**；
-- **不支持物理连续 / DMA**（不可对返回指针做 `virt_to_phys()`）；
-- **暂不支持用户态 `mmap` 映射**（后续将通过共享内存扩展支持）。
+- 属于虚拟连续内存（`vmalloc_user`），**不支持物理连续 / DMA**（不可对返回指针做 `virt_to_phys()`）。
 
 ---
 
@@ -52,6 +51,7 @@ int   aegean_mem_destroy(const char *name);
 ## 4. 内存所有权、版本演进与生命周期
 
 - **所有权归 `aegean.ko`**：内存块随 `aegean.ko` 存活，直到显式调用 `aegean_mem_destroy(name)` 或 `rmmod aegean`（`aegean_mem_exit` 自动回收全部未销毁区域）。
+- **用户态 `mmap` 引用保护**：用户态每通过 `AEGEAN_CTL_OPEN_MEM` 打开一个 FD，区域 `refcnt` 自动加 1，直到该 FD 关闭时减 1；因此用户态映射期间 `aegean_mem_destroy()` 会返回 `-EBUSY`，防止跨态 UAF。
 - **布局变更行为（`size` 或 `layout_ver` 不匹配）**：
   - 当旧区域 **`refcnt == 0`**（无插件持有）：自动释放旧内存并按新 `size`/`layout_ver` 重新 `vzalloc` 归零分配，`*reused = false`；
   - 当旧区域 **`refcnt > 0`**（仍有插件持有，例如热替换期间新旧版本并存）：**拒绝重分配并返回 `NULL`**，防止踩坏仍在运行中的旧版本数据。

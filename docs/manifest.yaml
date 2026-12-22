@@ -1,6 +1,10 @@
-version: 2
+version: 3
 mechanism_layer: aegean
 header_root: include/aegean.h
+uapi_header: include/aegean_uapi.h
+ctl_device: /dev/aegean_ctl
+iter_proc_dir: /proc/aegean/iter
+cli_tool: tools/aegeanctl.py
 symvers: build/core/Module.symvers
 status_file: /sys/kernel/debug/aegean/status
 
@@ -15,20 +19,6 @@ modules:
       - mprog / TCX multi-program priority chains
       - EXT / freplace atomic hot-replace
       - netns / cgroup scope filtering
-    apis:
-      aegean_hook_register:
-        context: process_only
-        sleepable: true
-        error_return: ERR_PTR
-      aegean_hook_unregister:
-        context: process_only
-        sleepable: true
-      aegean_current_netns_inum:
-        context: process_or_rcu
-        sleepable: false
-      aegean_current_cgroup_id:
-        context: process_or_rcu
-        sleepable: false
     limits:
       max_chain_entries_per_slot: 16
       max_name_bytes: 63
@@ -42,36 +32,76 @@ modules:
     replaces_ebpf:
       - bpf_timer (adds AEGEAN_TIMER_F_SLEEPABLE superset)
       - bpf_wq
-    apis:
-      aegean_timer_create:
-        context: process_only
-        sleepable: true
-        error_return: ERR_PTR
-      aegean_timer_start:
-        context: softirq_or_process
-        sleepable: false
-      aegean_timer_stop:
-        context: process_only
-        sleepable: true
-      aegean_timer_destroy:
-        context: process_only
-        sleepable: true
-      aegean_work_create:
-        context: process_only
-        sleepable: true
-        error_return: ERR_PTR
-      aegean_work_schedule:
-        context: softirq_or_process
-        sleepable: false
-      aegean_work_schedule_on:
-        context: softirq_or_process
-        sleepable: false
-      aegean_work_flush:
-        context: process_only
-        sleepable: true
-      aegean_work_destroy:
-        context: process_only
-        sleepable: true
+
+  - name: mem
+    api_prefix: aegean_mem_
+    status: stable
+    header: include/aegean.h
+    uapi_ioctl: AEGEAN_CTL_OPEN_MEM
+    doc: docs/modules/mem.md
+    reference: tests/selftest.c
+    replaces_ebpf:
+      - BPF_MAP_TYPE_ARENA
+      - BPF_MAP_TYPE_ARRAY
+      - BPF_MAP_TYPE_HASH
+      - BPF_MAP_TYPE_LRU_HASH
+    backing: vmalloc_user
+    dma_capable: false
+    userspace_mmap: true
+
+  - name: slab
+    api_prefix: aegean_slab_
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/slab.md
+    reference: tests/selftest.c
+    callbacks_safe_in: softirq_hardirq_process
+    sleepable: false
+
+  - name: ringbuf
+    api_prefix: aegean_rb_
+    status: stable
+    header: include/aegean.h
+    uapi_header: include/aegean_uapi.h
+    uapi_ioctl: AEGEAN_CTL_OPEN_RINGBUF
+    doc: docs/modules/ringbuf.md
+    reference: tests/selftest.c
+    replaces_ebpf:
+      - BPF_MAP_TYPE_RINGBUF
+      - BPF_MAP_TYPE_PERF_EVENT_ARRAY
+      - BPF_MAP_TYPE_USER_RINGBUF
+    directions: [AEGEAN_RB_K2U, AEGEAN_RB_U2K]
+    userspace_mmap: true
+    poll_epoll: true
+
+  - name: obj_storage
+    api_prefix: aegean_obj_storage_ / aegean_stack_trace_
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/obj_storage.md
+    reference: tests/selftest.c
+    replaces_ebpf:
+      - BPF_MAP_TYPE_TASK_STORAGE
+      - BPF_MAP_TYPE_SK_STORAGE
+      - BPF_MAP_TYPE_INODE_STORAGE
+      - BPF_MAP_TYPE_CGRP_STORAGE
+      - BPF_MAP_TYPE_STACK_TRACE
+    object_types: [AEGEAN_OBJ_TASK, AEGEAN_OBJ_SK, AEGEAN_OBJ_INODE, AEGEAN_OBJ_CGRP]
+    auto_cleanup: true
+
+  - name: ctl_iter
+    api_prefix: aegean_ctl_ / aegean_iter_
+    status: stable
+    header: include/aegean.h
+    uapi_header: include/aegean_uapi.h
+    cli: tools/aegeanctl.py
+    doc: docs/modules/ctl.md
+    reference: tests/selftest.c
+    replaces_ebpf:
+      - bpf_link FD auto-detach on process exit / kill -9
+      - BPF_PROG_TYPE_SYSCALL
+      - bpf_iter (/proc/aegean/iter)
+      - bpftool
 
   - name: dgram
     hook_type: AEGEAN_HOOK_SOCK_DGRAM
@@ -83,16 +113,6 @@ modules:
       - XDP (L4 UDP datagram offload & 1-to-N fan-out)
       - SK_SKB (UDP)
       - SOCKET_FILTER (UDP port)
-    callbacks:
-      on_rx:
-        context: softirq + rcu_read_lock
-        sleepable: false
-        multi_cpu_concurrent: true
-        chain_short_circuit: REPLY_or_DROP
-      on_tx:
-        context: process + rcu_read_lock
-        sleepable: false
-        multi_cpu_concurrent: true
     limits:
       tx_copy_max_bytes: 2048
       existing_sock_scan_max: 256
@@ -108,45 +128,9 @@ modules:
     replaces_ebpf:
       - SK_SKB (TCP)
       - SK_MSG (TCP observer)
-    callbacks:
-      on_rx:
-        context: softirq_or_kworker + local_bh_disable + rcu_read_lock
-        sleepable: false
-        per_conn_serialized: true
-        cross_conn_concurrent: true
-        chain_short_circuit: CONSUME_or_NEED_MORE
-      on_tx:
-        context: process + rcu_read_lock
-        sleepable: false
-        multi_cpu_concurrent: true
     limits:
       rx_peek_max_bytes: 8192
       inline_reply_bytes: 2048
       tx_copy_max_bytes: 8192
       ip_family: IPv4_and_IPv6
       existing_conns: new_accept_only
-
-  - name: mem
-    api_prefix: aegean_mem_
-    status: stable
-    header: include/aegean.h
-    doc: docs/modules/mem.md
-    reference: tests/selftest.c
-    replaces_ebpf:
-      - BPF_MAP_TYPE_ARRAY
-      - BPF_MAP_TYPE_HASH
-      - BPF_MAP_TYPE_LRU_HASH
-    apis:
-      aegean_mem_acquire:
-        context: process_only
-        sleepable: true
-        error_return: NULL
-      aegean_mem_put:
-        context: process_only
-        sleepable: true
-      aegean_mem_destroy:
-        context: process_only
-        sleepable: true
-    backing: vzalloc_kernel_only
-    dma_capable: false
-    userspace_mmap: false
