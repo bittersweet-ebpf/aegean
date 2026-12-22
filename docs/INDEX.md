@@ -11,12 +11,14 @@
 | 同槽位多策略优先级链、按条目原子热替换、`netns`/`cgroup` 作用域过滤 | `mprog` / `TCX`、`EXT`/`freplace`、作用域过滤 | **`slot`** (`aegean_hook_*` + `aegean_scope`) | `include/aegean.h` | [modules/slot.md](modules/slot.md) | `tests/selftest.c` |
 | 托管高精度定时器（softirq / 可睡眠）与后台可睡眠工作队列，卸载自动排空 | `bpf_timer`（突破不可睡眠限制）、`bpf_wq` | **`async`** (`aegean_timer_*` + `aegean_work_*`) | `include/aegean.h` | [modules/async.md](modules/async.md) | `tests/selftest.c` |
 | 持久化热状态区 + 跨态零拷贝 `mmap` 共享地址空间 | `BPF_MAP_TYPE_ARENA` / `ARRAY` / `HASH` / `LRU_*` | **`mem`** (`aegean_mem_*` + `OPEN_MEM`) | `include/aegean.h`, `aegean_uapi.h` | [modules/mem.md](modules/mem.md) | `tests/selftest.c` |
-| 软中断安全 per-CPU 有界动态对象池 | 内核态动态对象池（补齐固定 Map 短板） | **`slab`** (`aegean_slab_*`) | `include/aegean.h` | [modules/slab.md](modules/slab.md) | `tests/selftest.c` |
+| 软中断安全 per-CPU 有界动态对象池 | 内核态动态对象池 | **`slab`** (`aegean_slab_*`) | `include/aegean.h` | [modules/slab.md](modules/slab.md) | `tests/selftest.c` |
 | 双向无锁零拷贝跨态环形事件流 + `poll`/`epoll` 唤醒 | `RINGBUF`、`PERF_EVENT_ARRAY`、`USER_RINGBUF` | **`ringbuf`** (`aegean_rb_*` + `OPEN_RINGBUF`) | `include/aegean.h`, `aegean_uapi.h` | [modules/ringbuf.md](modules/ringbuf.md) | `tests/selftest.c`, `selftest.py` |
 | 按内核对象自动清理的本地存储（Task/Sock/Inode/Cgroup）+ 内核/用户栈回溯 | `TASK`/`SK`/`INODE`/`CGRP_STORAGE`、`STACK_TRACE` | **`obj_storage`** (`aegean_obj_storage_*` + `stack_trace`) | `include/aegean.h` | [modules/obj_storage.md](modules/obj_storage.md) | `tests/selftest.c` |
-| `/dev/aegean_ctl` 控制面、FD 绑定进程退出自动摘钩、同步控制调用、`/proc` 对象迭代器与 CLI | `bpf_link` FD、`BPF_PROG_TYPE_SYSCALL`、`bpf_iter`、`bpftool` | **`ctl` & `iter`** (`aegean_ctl_*` + `aegean_iter_*` + `aegeanctl.py`) | `include/aegean.h`, `aegean_uapi.h` | [modules/ctl.md](modules/ctl.md) | `tools/aegeanctl.py`, `tests/selftest.c` |
-| UDP 收包快速拦截、原地回包、丢包、`1-to-N` 多包扇出、发送观测 | `XDP` (L4 UDP 替代)、`SK_SKB` (UDP)、`SOCKET_FILTER` | **`dgram`** (`AEGEAN_HOOK_SOCK_DGRAM`) | `include/aegean.h` | [modules/dgram.md](modules/dgram.md) | `tests/selftest.c` |
-| TCP 字节流无损 Peek、拆包等待、内核快速消费/回包、Pipelining 保序透传、不断流热升级 | `SK_SKB` (TCP)、`SK_MSG` | **`stream`** (`AEGEAN_HOOK_SOCK_STREAM`) | `include/aegean.h` | [modules/stream.md](modules/stream.md) | `tests/selftest.c` |
+| `/dev/aegean_ctl` 控制面、FD 自动摘钩、同步控制调用、`/proc` 对象迭代器与 CLI | `bpf_link` FD、`SYSCALL`、`bpf_iter`、`bpftool` | **`ctl` & `iter`** (`aegean_ctl_*` + `aegean_iter_*` + `aegeanctl.py`) | `include/aegean.h`, `aegean_uapi.h` | [modules/ctl.md](modules/ctl.md) | `tools/aegeanctl.py`, `tests/selftest.c` |
+| UDP 收包快速拦截、原地回包、丢包、`1-to-N` 多包扇出、多 `netns` 支持 | `XDP` (L4 UDP 替代)、`SK_SKB` (UDP) | **`dgram`** (`AEGEAN_HOOK_SOCK_DGRAM`) | `include/aegean.h` | [modules/dgram.md](modules/dgram.md) | `tests/selftest.c` |
+| TCP 字节流无损 Peek、跨连接转发/镜像、内核主动建连、`on_close`、Pipelining 保序 | `SK_SKB` (TCP)、`SK_MSG`、`SOCKMAP`/`SOCKHASH` | **`stream`** (`AEGEAN_HOOK_SOCK_STREAM`) | `include/aegean.h` | [modules/stream.md](modules/stream.md) | `tests/selftest.c` |
+| TCP 状态事件调优、入站报文过滤、UDP `SO_REUSEPORT` 自定义选流 | `SOCK_OPS`、`SOCKET_FILTER`、`SK_REUSEPORT`/`REUSEPORT_SOCKARRAY` | **`sock_ext`** (`SOCK_OPS` / `SOCK_FILTER` / `REUSEPORT`) | `include/aegean.h` | [modules/sock_ext.md](modules/sock_ext.md) | `tests/selftest.c` |
+| L2/L3 报文改包/校验和/克隆扇出、`DEVMAP`/`CPUMAP` 转发、流解析、轻量级隧道与 L2 `rx_handler` | `SCHED_CLS`/`ACT`、`NETFILTER`、`LWT_*`、`FLOW_DISSECTOR`、`DEVMAP`/`CPUMAP` | **`net_pkt`** (`PKT` / `LWT` / `RX_HANDLER`) | `include/aegean.h` | [modules/net_pkt.md](modules/net_pkt.md) | `tests/selftest.c` |
 
 > 机器可读清单见 [manifest.yaml](manifest.yaml)。
 
@@ -58,5 +60,5 @@ make -C /path/to/aegean selftest
 
 ## 4. 明确不支持的边界（避免误用）
 
-- **不支持修改内核源码或使用任何 eBPF 接口**（如 `ndo_bpf` 驱动 pre-`skb` XDP、`bpf_map`、`sched_ext`、官方全量 `security_add_hooks` LSM 等）。
-- **尚未实现的后续阶段模块**：L2/L3 通用报文钩子（`net_pkt`）、`net_sock` 增强（跨连接发送/`SOCK_OPS`/`REUSEPORT`）、通用 `trace`/`ftrace`/`kprobe`/`perf`、容器 `cgroup`/`fsnotify`、主线子系统 `struct_ops`、`uring_cmd`、`page_fault` 尚未合入本仓库，开发前请以本索引与 `include/aegean.h` 为准。
+- **不支持修改内核源码或使用任何 eBPF 接口**（如 `ndo_bpf` 驱动 pre-`skb` XDP、`LWTUNNEL_ENCAP_BPF`、`bpf_map`、`sched_ext`、官方全量 `security_add_hooks` LSM 等）。
+- **尚未实现的后续阶段模块**：通用 `trace`/`ftrace`/`kprobe`/`perf`/`uprobe`、容器 `cgroup`/`fsnotify`、主线子系统 `struct_ops`、`uring_cmd`、`page_fault` 尚未合入本仓库，开发前请以本索引与 `include/aegean.h` 为准。

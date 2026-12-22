@@ -6,14 +6,14 @@
 
 - **入站拦截点（RX）**：通过 `udp_sk->encap_rcv()` 在报文进入 `sk_receive_queue` **之前**拦截；返回 `REPLY` 或 `DROP` 时完全旁路用户态，原地复用 `skb` 回包（优先 `__dev_direct_xmit` 直发原 RX 队列）。
 - **套接字发现**：
-  - 注册时自动扫描 `init_net.ipv4.udp_table` 中已绑定目标端口的现有 socket（最多 256 个）；
-  - 后续新绑定的 socket 通过 `udp_lib_get_port()` 的 `kretprobe` 自动挂载。
+  - 注册时自动遍历**所有网络命名空间（`for_each_net_rcu`）**的 `net->ipv4.udp_table` 挂载已绑定目标端口的现有 socket（最多 256 个）；
+  - 后续在任意 `netns` 新绑定的 socket 通过 `udp_lib_get_port()` 的 `kretprobe` 自动挂载。
 - **出站观测点（TX，可选）**：包装 `sk->sk_prot->sendmsg`，在用户态 `sendmsg()` 成功后异步旁路通知 `on_tx`。
 - **当前不支持的范围**：
-  - 仅支持 **IPv4（`AF_INET`）** 与 **`init_net`** 命名空间，跳过已设置 `encap_type != 0` 的隧道 socket（如 VXLAN/Geneve）。
+  - 仅支持 **IPv4（`AF_INET`）**，跳过已设置 `encap_type != 0` 的隧道 socket（如 VXLAN/Geneve）。
   - `AEGEAN_DGRAM_REPLY` 与 `aegean_dgram_emit*()` 仅支持以太网（`ARPHRD_ETHER`）与环回设备（`ARPHRD_LOOPBACK`）。
   - 同一 UDP 端口通过同一个 `slot_name` 支持**最多 16 个多策略优先级链**（详见 [slot.md](slot.md)）；不同 `slot_name` 绑定同一端口返回 `-EADDRINUSE`。
-  - 支持条目级 `scope` 过滤（`AEGEAN_SCOPE_F_NETNS` / `AEGEAN_SCOPE_F_CGROUP`）；返回 `AEGEAN_DGRAM_PASS` 时继续执行链中下一个策略，返回 `REPLY`/`DROP` 立即短路。
+  - 支持条目级 `scope` 过滤（`AEGEAN_SCOPE_F_NETNS` / `AEGEAN_SCOPE_F_CGROUP`），且 `dctx->netns_inum` 实时透出当前 socket 的 `netns` inode；返回 `AEGEAN_DGRAM_PASS` 时继续执行链中下一个策略，返回 `REPLY`/`DROP` 立即短路。
 
 ---
 

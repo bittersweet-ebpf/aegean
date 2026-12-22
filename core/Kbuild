@@ -13,6 +13,8 @@ aegean-y := \
 	state/obj_storage.o \
 	state/helpers.o \
 	hook/dgram.o \
-	hook/stream.o
+	hook/stream.o \
+	hook/sock_ext.o \
+	hook/net_pkt.o
 
 ccflags-y := -I$(src)/../include -I$(src) -Wall -Wextra -Wno-unused-parameter

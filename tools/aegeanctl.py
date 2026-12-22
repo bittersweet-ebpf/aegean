@@ -135,7 +135,16 @@ AEGEAN_CTL_OPEN_RINGBUF = _IOWR("A", 0x06, AegeanCtlOpenRb)
 AEGEAN_CTL_CALL = _IOWR("A", 0x07, AegeanCtlCall)
 AEGEAN_RB_NOTIFY = _IO("A", 0x20)
 
-HOOK_TYPE_NAMES = {1: "SOCK_DGRAM", 2: "SOCK_STREAM"}
+HOOK_TYPE_NAMES = {
+    1: "SOCK_DGRAM",
+    2: "SOCK_STREAM",
+    3: "SOCK_OPS",
+    4: "SOCK_FILTER",
+    5: "REUSEPORT",
+    6: "PKT",
+    7: "LWT",
+    8: "RX_HANDLER",
+}
 
 
 def open_ctl():

@@ -436,6 +436,7 @@ static int aegean_dgram_encap_rcv(struct sock *sk, struct sk_buff *skb)
 	dctx.daddr = iph->daddr;
 	dctx.dport = uh->dest;
 	dctx.raw_ctx = skb;
+	dctx.netns_inum = sock_net(sk)->ns.inum;
 
 	payload = (const u8 *)(uh + 1);
 	payload_len = skb->len - sizeof(*uh);
@@ -581,6 +582,7 @@ static int aegean_udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 
 			dctx.saddr = inet->inet_saddr;
 			dctx.sport = inet->inet_sport;
+			dctx.netns_inum = sock_net(sk)->ns.inum;
 			if (msg->msg_name &&
 			    msg->msg_namelen >= sizeof(struct sockaddr_in)) {
 				const struct sockaddr_in *sin = msg->msg_name;
@@ -693,31 +695,36 @@ static void aegean_dgram_attach_sock(struct sock *sk, struct aegean_slot *slot,
 
 static int aegean_dgram_scan_existing(struct aegean_slot *slot, u16 port)
 {
-	struct udp_table *udptable = init_net.ipv4.udp_table;
-	struct udp_hslot *hslot;
 	struct sock **socks;
-	struct sock *sk;
+	struct net *net;
 	int i, n = 0;
-
-	if (!udptable)
-		return 0;
 
 	socks = kcalloc(AEGEAN_DGRAM_SCAN_MAX, sizeof(*socks), GFP_KERNEL);
 	if (!socks)
 		return -ENOMEM;
 
-	hslot = udp_hashslot(udptable, &init_net, port);
-
 	rcu_read_lock();
-	sk_for_each_rcu(sk, &hslot->head) {
-		if (sk->sk_family != AF_INET)
+	for_each_net_rcu(net) {
+		struct udp_table *udptable = net->ipv4.udp_table;
+		struct udp_hslot *hslot;
+		struct sock *sk;
+
+		if (!udptable)
 			continue;
-		if (inet_sk(sk)->inet_num != port)
-			continue;
+
+		hslot = udp_hashslot(udptable, net, port);
+		sk_for_each_rcu(sk, &hslot->head) {
+			if (sk->sk_family != AF_INET)
+				continue;
+			if (inet_sk(sk)->inet_num != port)
+				continue;
+			if (n >= AEGEAN_DGRAM_SCAN_MAX)
+				break;
+			if (refcount_inc_not_zero(&sk->sk_refcnt))
+				socks[n++] = sk;
+		}
 		if (n >= AEGEAN_DGRAM_SCAN_MAX)
 			break;
-		if (refcount_inc_not_zero(&sk->sk_refcnt))
-			socks[n++] = sk;
 	}
 	rcu_read_unlock();
 

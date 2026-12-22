@@ -5,6 +5,7 @@
 #include <linux/atomic.h>
 #include <linux/cgroup.h>
 #include <linux/completion.h>
+#include <linux/if.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/percpu.h>
@@ -46,9 +47,30 @@ struct aegean_active_cb {
 			aegean_dgram_tx_fn on_tx;
 		} dgram;
 		struct {
-			aegean_stream_rx_fn on_rx;
-			aegean_stream_tx_fn on_tx;
+			aegean_stream_rx_fn    on_rx;
+			aegean_stream_tx_fn    on_tx;
+			aegean_stream_close_fn on_close;
 		} stream;
+		struct {
+			aegean_sock_ops_fn on_state;
+		} sock_ops;
+		struct {
+			aegean_sock_filter_fn on_pkt;
+		} sock_filter;
+		struct {
+			aegean_reuseport_fn on_select;
+		} reuseport;
+		struct {
+			aegean_pkt_fn on_pkt;
+		} pkt;
+		struct {
+			aegean_lwt_input_fn  on_input;
+			aegean_lwt_output_fn on_output;
+			aegean_lwt_xmit_fn   on_xmit;
+		} lwt;
+		struct {
+			aegean_rx_handler_fn on_rx;
+		} rx_handler;
 	};
 };
 
@@ -83,7 +105,14 @@ struct aegean_slot {
 	char                          name[AEGEAN_NAME_MAX];
 	enum aegean_hook_type         type;
 	const struct aegean_backend_ops *ops;
-	u16                           port;		/* Target port for socket hooks */
+	/* Target descriptors used by backends */
+	u16                           port;
+	u8                            l4_proto;
+	u8                            pkt_pf;
+	enum aegean_pkt_hook          pkt_hook;
+	u16                           lwt_encap_type;
+	u32                           target_netns;
+	char                          ifname[IFNAMSIZ];
 	struct list_head              entries;		/* Sorted active entries (slot_mutex) */
 	u32                           entry_count;
 	struct aegean_cb_chain __rcu *chain;		/* RCU hot-path snapshot */
@@ -133,14 +162,14 @@ static inline void aegean_cb_put(struct aegean_active_cb *cb)
 	percpu_ref_put(&cb->ref);
 }
 
-static inline bool aegean_scope_matches_sock(const struct aegean_scope *scope,
-					     struct sock *sk)
+static inline bool aegean_scope_matches_net(const struct aegean_scope *scope,
+					    u32 netns_inum, struct sock *sk)
 {
 	if (likely(!scope->flags))
 		return true;
 
 	if (scope->flags & AEGEAN_SCOPE_F_NETNS) {
-		if (!sk || sock_net(sk)->ns.inum != scope->netns_inum)
+		if (netns_inum != scope->netns_inum)
 			return false;
 	}
 
@@ -161,6 +190,16 @@ static inline bool aegean_scope_matches_sock(const struct aegean_scope *scope,
 	return true;
 }
 
+static inline bool aegean_scope_matches_sock(const struct aegean_scope *scope,
+					     struct sock *sk)
+{
+	if (likely(!scope->flags))
+		return true;
+	if (!sk)
+		return false;
+	return aegean_scope_matches_net(scope, sock_net(sk)->ns.inum, sk);
+}
+
 /* Backend registry & slot core */
 int  aegean_backend_register(const struct aegean_backend_ops *ops);
 void aegean_backend_unregister(enum aegean_hook_type type);
@@ -170,10 +209,15 @@ int  aegean_slot_init(void);
 void aegean_slot_exit(void);
 void aegean_slot_dump(struct seq_file *m);
 void aegean_slot_put(struct aegean_slot *slot);
+struct aegean_slot *aegean_slot_get_by_name(const char *name,
+					    enum aegean_hook_type type);
 u32  aegean_slot_count(void);
 u32  aegean_slot_snapshot(struct aegean_ctl_slot_info *out, u32 max_slots);
 int  aegean_slot_detach_by_name(const char *slot_name, const char *entry_name);
 int  aegean_slot_verify_entry(const char *slot_name, const char *entry_name);
+
+/* Net namespace lookup helper (returns net with get_net() ref or NULL) */
+struct net *aegean_get_net_by_inum(u32 netns_inum);
 
 /* Persistent memory (state/mem.c) */
 int  aegean_mem_init(void);
@@ -224,5 +268,11 @@ void aegean_dgram_exit(void);
 
 int  aegean_stream_init(void);
 void aegean_stream_exit(void);
+
+int  aegean_sock_ext_init(void);
+void aegean_sock_ext_exit(void);
+
+int  aegean_net_pkt_init(void);
+void aegean_net_pkt_exit(void);
 
 #endif /* _AEGEAN_INTERNAL_H_ */

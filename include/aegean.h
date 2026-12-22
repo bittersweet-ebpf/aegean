@@ -2,12 +2,15 @@
 /*
  * Aegean - stock-kernel LKM mechanism layer for kernel offloading plugins.
  *
- * Public narrow contract exported by aegean.ko. The header is application
- * neutral and 100% independent of eBPF: hook slots with RCU multi-policy
- * priority chains, hot-replace, scope filtering, managed async timer/wq,
- * zero-copy mmap persistent memory, per-CPU slab, lockless bidirectional
- * ringbuf, generic object local storage, stack trace helpers, /dev/aegean_ctl
- * control handlers, and seq_file iterators.
+ * Public narrow contract exported by aegean.ko. Application neutral and 100%
+ * independent of eBPF:
+ *  - Socket hooks: SOCK_DGRAM, SOCK_STREAM (with cross-conn send & connect),
+ *    SOCK_OPS, SOCK_FILTER, REUSEPORT
+ *  - Packet hooks: L2/L3 Netfilter PKT, LWTunnel, L2 RX_HANDLER, DEVMAP/CPUMAP
+ *    forwarding, flow dissection & csum helpers
+ *  - Core orchestration: RCU multi-policy priority chains, hot-replace, scope,
+ *    managed async timer/wq, mmap mem, per-CPU slab, lockless ringbuf,
+ *    generic object local storage, stack trace, /dev/aegean_ctl, /proc iter.
  */
 #ifndef _AEGEAN_H_
 #define _AEGEAN_H_
@@ -15,7 +18,10 @@
 #include <linux/types.h>
 #include "aegean_uapi.h"
 
+struct net;
 struct seq_file;
+struct sk_buff;
+struct sock;
 
 /* ==================== 1. UDP datagram hook ==================== */
 
@@ -36,32 +42,20 @@ struct aegean_dgram_ctx {
 	__be32 daddr;			/* Local IPv4 (on_rx) / peer IPv4 (on_tx) */
 	__be16 dport;			/* Local port (on_rx) / peer port (on_tx) */
 	void  *raw_ctx;			/* Opaque mechanism-layer context (on_rx only) */
+	u32    netns_inum;		/* Socket network namespace inode */
 };
 
-/*
- * Emit one extra UDP datagram to the peer of the current on_rx() packet.
- * Used for 1-to-N fan-out (for example a Multi-GET that exceeds one MTU).
- * Call zero or more times from on_rx() before returning AEGEAN_DGRAM_REPLY
- * (final datagram) or AEGEAN_DGRAM_DROP.
- */
 int aegean_dgram_emit(struct aegean_dgram_ctx *dctx, const void *buf, size_t len);
 int aegean_dgram_emit_parts(struct aegean_dgram_ctx *dctx,
 			    const void *hdr, size_t hdr_len,
 			    const void *body, size_t body_len);
 
-/*
- * Softirq RX callback, invoked from udp_sk->encap_rcv() before the skb is
- * queued to userspace. On AEGEAN_DGRAM_REPLY, aegean.ko copies reply_buf
- * before leaving softirq, so plugins may use per-CPU scratch (never stack).
- * Returning AEGEAN_DGRAM_PASS advances to the next policy in the slot chain.
- */
 typedef enum aegean_dgram_act (*aegean_dgram_rx_fn)(
 	struct aegean_dgram_ctx *dctx,
 	const u8 *buf, size_t len,
 	struct aegean_dgram_verdict *verdict,
 	void *priv);
 
-/* Optional observer of userspace sendmsg() on a tracked UDP socket. */
 typedef void (*aegean_dgram_tx_fn)(
 	struct aegean_dgram_ctx *dctx,
 	const u8 *buf, size_t len,
@@ -85,31 +79,170 @@ struct aegean_stream_verdict {
 struct aegean_stream_ctx {
 	u64   conn_id;
 	void *conn_priv;
+	u32   netns_inum;		/* Socket network namespace inode */
 };
 
-/*
- * Lossless peek of ordered unread TCP bytes. Returning CONSUME_* may cover
- * several pipelined requests in one verdict; aegean.ko then drains any
- * remaining unread bytes so a single segment can carry a request batch.
- * PASSTHROUGH advances to the next policy in the slot chain; if all policies
- * pass, userspace is woken and later bytes are held until sendmsg completes.
- * Unregistering a live slot restores native callbacks so rmmod never stalls.
- */
 typedef enum aegean_stream_act (*aegean_stream_rx_fn)(
 	struct aegean_stream_ctx *sctx,
 	const u8 *buf, size_t len,
 	struct aegean_stream_verdict *verdict,
 	void *priv);
 
-/* Optional observer of userspace sendmsg() on a tracked TCP connection. */
 typedef void (*aegean_stream_tx_fn)(
 	struct aegean_stream_ctx *sctx,
 	const u8 *buf, size_t len,
 	void *priv);
 
-/* ==================== 3. Scope, registration & chains ==================== */
+/* Optional callback invoked when a tracked TCP connection closes or detaches. */
+typedef void (*aegean_stream_close_fn)(
+	struct aegean_stream_ctx *sctx,
+	void *priv);
 
-/* Scope filter flags (zero = global, no filtering) */
+/*
+ * Send bytes to ANY tracked TCP connection by conn_id (cross-connection forward
+ * & 1-to-N mirror, equivalent to and surpassing SOCKMAP/SK_MSG).
+ * Safe in BOTH softirq (on_rx, dispatches async send work) and process context
+ * (sends synchronously under lock_sock).
+ */
+int aegean_stream_send(u64 conn_id, const void *buf, size_t len);
+
+/*
+ * Open an active outbound IPv4 TCP connection and attach it to an existing
+ * AEGEAN_HOOK_SOCK_STREAM slot so inbound replies trigger on_rx().
+ * netns_inum == 0 uses init_net. Returns conn_id (> 0) or -errno. Process ctx.
+ */
+s64 aegean_stream_connect_v4(const char *slot_name, __be32 daddr, __be16 dport,
+			     u32 netns_inum);
+
+/* Close an outbound connection created by aegean_stream_connect_v4(). Process ctx. */
+int aegean_stream_close_conn(u64 conn_id);
+
+/* ==================== 3. Extended socket hooks (SOCK_OPS / FILTER / REUSEPORT) ==================== */
+
+struct aegean_sock_ops_ctx {
+	struct sock *sk;		/* Direct access to tcp_sock / sock fields */
+	int          old_state;		/* Previous TCP state (TCP_*) */
+	int          new_state;		/* New TCP state (TCP_*) */
+	u16          family;		/* AF_INET or AF_INET6 */
+	__be32       saddr;		/* IPv4 local address (AF_INET) */
+	__be32       daddr;		/* IPv4 peer address (AF_INET) */
+	__be16       sport;		/* Local port (network byte order) */
+	__be16       dport;		/* Peer port (network byte order) */
+	u32          srtt_us;		/* Smoothed RTT in microseconds */
+	u32          snd_cwnd;		/* Current congestion window */
+	u32          netns_inum;
+};
+
+/* Invoked on TCP state transitions (kprobe on tcp_set_state). Atomic ctx; no sleep. */
+typedef void (*aegean_sock_ops_fn)(struct aegean_sock_ops_ctx *ctx, void *priv);
+
+/* Packet verdict shared by PKT, SOCK_FILTER, RX_HANDLER */
+enum aegean_pkt_act {
+	AEGEAN_PKT_PASS = 0,		/* Continue chain; default accept if chain ends */
+	AEGEAN_PKT_ACCEPT,		/* Short-circuit accept */
+	AEGEAN_PKT_DROP,		/* Short-circuit drop */
+	AEGEAN_PKT_STOLEN,		/* Plugin took ownership of skb (redirected/queued) */
+};
+
+struct aegean_sock_filter_ctx {
+	struct sk_buff *skb;
+	u8              pf;		/* NFPROTO_IPV4 or NFPROTO_IPV6 */
+	u8              l4_proto;	/* IPPROTO_TCP / UDP / ICMP ... */
+	__be32          saddr;		/* IPv4 src (network byte order) */
+	__be32          daddr;		/* IPv4 dst (network byte order) */
+	__be16          sport;		/* L4 src port (network byte order) */
+	__be16          dport;		/* L4 dst port (network byte order) */
+	u32             netns_inum;
+};
+
+typedef enum aegean_pkt_act (*aegean_sock_filter_fn)(
+	struct aegean_sock_filter_ctx *ctx, void *priv);
+
+struct aegean_reuseport_ctx {
+	struct sk_buff *skb;
+	__be32          saddr;
+	__be16          sport;
+	__be32          daddr;
+	__be16          dport;
+	u32             netns_inum;
+	u32             sock_count;	/* Number of SO_REUSEPORT sockets in group */
+};
+
+/* Return index in [0, ctx->sock_count - 1] to steer packet, or < 0 to pass/default. */
+typedef int (*aegean_reuseport_fn)(struct aegean_reuseport_ctx *ctx, void *priv);
+
+/* ==================== 4. L2/L3 Packet, LWTunnel & RX Handler hooks ==================== */
+
+enum aegean_pkt_hook {
+	AEGEAN_PKT_L2_INGRESS = 1,	/* NFPROTO_NETDEV NF_NETDEV_INGRESS (requires ifname) */
+	AEGEAN_PKT_L2_EGRESS,		/* NFPROTO_NETDEV NF_NETDEV_EGRESS (requires ifname) */
+	AEGEAN_PKT_L3_PRE_ROUTING,	/* NF_INET_PRE_ROUTING (all netns via pernet) */
+	AEGEAN_PKT_L3_LOCAL_IN,		/* NF_INET_LOCAL_IN */
+	AEGEAN_PKT_L3_FORWARD,		/* NF_INET_FORWARD */
+	AEGEAN_PKT_L3_LOCAL_OUT,	/* NF_INET_LOCAL_OUT */
+	AEGEAN_PKT_L3_POST_ROUTING,	/* NF_INET_POST_ROUTING */
+};
+
+/* Protocol family selector for L3 packet hooks (0 -> NFPROTO_IPV4) */
+#define AEGEAN_PKT_PF_IPV4		2U	/* NFPROTO_IPV4 */
+#define AEGEAN_PKT_PF_IPV6		10U	/* NFPROTO_IPV6 */
+#define AEGEAN_PKT_PF_INET		1U	/* NFPROTO_INET (IPv4 + IPv6) */
+
+struct aegean_pkt_ctx {
+	struct sk_buff *skb;
+	int             ifindex;	/* Ingress/egress net_device ifindex */
+	u32             netns_inum;
+	u16             protocol;	/* skb->protocol (network byte order) */
+	u8              hook_point;	/* enum aegean_pkt_hook */
+	u8              pf;		/* NFPROTO_* */
+	u32             ct_info;	/* nf_conntrack ctinfo (0 if untracked) */
+	u32             ct_mark;	/* nf_conntrack mark (0 if untracked) */
+};
+
+typedef enum aegean_pkt_act (*aegean_pkt_fn)(struct aegean_pkt_ctx *pctx,
+					     void *priv);
+
+/* Lightweight tunnel callbacks (lwtunnel_encap_add_ops, non-BPF encap type) */
+typedef int (*aegean_lwt_input_fn)(struct sk_buff *skb, void *priv);
+typedef int (*aegean_lwt_output_fn)(struct net *net, struct sock *sk,
+				    struct sk_buff *skb, void *priv);
+typedef int (*aegean_lwt_xmit_fn)(struct sk_buff *skb, void *priv);
+
+/* L2 netdev_rx_handler callback (custom protocol / flow dissector) */
+struct aegean_rx_handler_ctx {
+	struct sk_buff *skb;
+	int             ifindex;
+	u32             netns_inum;
+	u16             protocol;
+};
+
+typedef enum aegean_pkt_act (*aegean_rx_handler_fn)(
+	struct aegean_rx_handler_ctx *ctx, void *priv);
+
+/* Flow dissector output (populated by aegean_pkt_flow_dissect) */
+struct aegean_flow_keys {
+	u16    n_proto;			/* Network protocol (ETH_P_IP / ETH_P_IPV6) */
+	u8     ip_proto;		/* IPPROTO_TCP / UDP / ICMP ... */
+	u8     addr_type;		/* 4 = IPv4, 6 = IPv6, 0 = other */
+	__be32 src_ip4;
+	__be32 dst_ip4;
+	__be16 sport;
+	__be16 dport;
+	u32    flow_hash;
+};
+
+/* Packet cloning, DEVMAP/CPUMAP redirect, flow dissection, csum & tunnel helpers */
+int aegean_pkt_clone_xmit(struct sk_buff *skb, int target_ifindex);
+int aegean_pkt_redirect_dev(struct sk_buff *skb, int target_ifindex);
+int aegean_pkt_redirect_cpu(struct sk_buff *skb, int target_cpu);
+int aegean_pkt_flow_dissect(const struct sk_buff *skb,
+			    struct aegean_flow_keys *out);
+int aegean_pkt_l4_csum_update(struct sk_buff *skb);
+int aegean_lwt_encap_ip4(struct sk_buff *skb, __be32 saddr, __be32 daddr,
+			 u8 proto);
+
+/* ==================== 5. Scope, registration & chains ==================== */
+
 #define AEGEAN_SCOPE_F_NETNS	0x01U	/* Match target netns inode (net->ns.inum) */
 #define AEGEAN_SCOPE_F_CGROUP	0x02U	/* Match target cgroup v2 ID */
 
@@ -119,11 +252,9 @@ struct aegean_scope {
 	u64 cgroup_id;			/* Non-zero when AEGEAN_SCOPE_F_CGROUP set */
 };
 
-/* Helper queries for current task's netns / cgroup v2 ID (safe in process/RCU) */
 u32 aegean_current_netns_inum(void);
 u64 aegean_current_cgroup_id(void);
 
-/* Registration flags (desc->flags) */
 #define AEGEAN_HOOK_F_REPLACE	0x00U	/* Default: hot-replace same entry_name */
 #define AEGEAN_HOOK_F_EXCL	0x01U	/* Return -EEXIST if entry_name exists */
 
@@ -133,6 +264,12 @@ u64 aegean_current_cgroup_id(void);
 enum aegean_hook_type {
 	AEGEAN_HOOK_SOCK_DGRAM = 1,
 	AEGEAN_HOOK_SOCK_STREAM,
+	AEGEAN_HOOK_SOCK_OPS,
+	AEGEAN_HOOK_SOCK_FILTER,
+	AEGEAN_HOOK_REUSEPORT,
+	AEGEAN_HOOK_PKT,
+	AEGEAN_HOOK_LWT,
+	AEGEAN_HOOK_RX_HANDLER,
 	AEGEAN_HOOK_TYPE_MAX,
 };
 
@@ -140,14 +277,6 @@ struct aegean_hook_desc {
 	const char           *slot_name;
 	enum aegean_hook_type type;
 	void                 *priv;
-	/*
-	 * Multi-policy chain & scope controls (zero-initialized defaults preserve
-	 * legacy single-entry hot-replace behavior):
-	 *   entry_name == NULL -> defaults to slot_name
-	 *   priority           -> lower runs first; ties follow registration order
-	 *   flags              -> AEGEAN_HOOK_F_REPLACE (0) or AEGEAN_HOOK_F_EXCL
-	 *   scope              -> optional netns/cgroup filter (flags == 0: global)
-	 */
 	const char           *entry_name;
 	s32                   priority;
 	u32                   flags;
@@ -159,148 +288,123 @@ struct aegean_hook_desc {
 			aegean_dgram_tx_fn on_tx;	/* May be NULL */
 		} dgram;
 		struct {
-			u16                 port;	/* Host byte order */
-			aegean_stream_rx_fn on_rx;
-			aegean_stream_tx_fn on_tx;	/* May be NULL */
+			u16                    port;	/* Host byte order */
+			aegean_stream_rx_fn    on_rx;
+			aegean_stream_tx_fn    on_tx;	/* May be NULL */
+			aegean_stream_close_fn on_close;/* May be NULL */
 		} stream;
+		struct {
+			u16                port;	/* 0 = all ports; host byte order */
+			aegean_sock_ops_fn on_state;
+		} sock_ops;
+		struct {
+			u16                   port;	/* 0 = all ports; host byte order */
+			u8                    l4_proto;	/* 0 = all, or IPPROTO_TCP/UDP */
+			aegean_sock_filter_fn on_pkt;
+		} sock_filter;
+		struct {
+			u16                 port;	/* Host byte order, non-zero */
+			aegean_reuseport_fn on_select;
+		} reuseport;
+		struct {
+			enum aegean_pkt_hook hook_point;
+			u8                   pf;	/* L3: AEGEAN_PKT_PF_* (0->IPV4) */
+			const char          *ifname;	/* L2: netdev name (e.g. "lo", "eth0") */
+			u32                  netns_inum;/* L2: 0 -> init_net */
+			aegean_pkt_fn        on_pkt;
+		} pkt;
+		struct {
+			u16                  encap_type;/* 0 -> default non-BPF slot (RPL) */
+			aegean_lwt_input_fn  on_input;	/* May be NULL */
+			aegean_lwt_output_fn on_output;	/* May be NULL */
+			aegean_lwt_xmit_fn   on_xmit;	/* May be NULL */
+		} lwt;
+		struct {
+			const char          *ifname;	/* Target netdev name */
+			u32                  netns_inum;/* 0 -> init_net */
+			aegean_rx_handler_fn on_rx;
+		} rx_handler;
 	};
 };
 
 struct aegean_handle;
 
-/*
- * Register a policy entry into a slot.
- * Returns ERR_PTR(-errno) on failure (check with IS_ERR()).
- */
 struct aegean_handle *aegean_hook_register(const struct aegean_hook_desc *desc);
-
-/*
- * Remove this handle's entry from its slot, drain in-flight callbacks via
- * percpu_ref, stop/drain any async timers/works bound to this handle, and
- * detach the backend if the slot chain becomes empty.
- */
 void aegean_hook_unregister(struct aegean_handle *h);
 
-/* ==================== 4. Named persistent memory (mmap-able) ==================== */
+/* ==================== 6. Named persistent memory (mmap-able) ==================== */
 
-/*
- * Acquire a named zero-initialized vmalloc_user region owned by aegean.ko.
- * Matching name, size, and layout_ver reconnects to existing contents after
- * plugin reload. Userspace may zero-copy mmap this region via /dev/aegean_ctl
- * (AEGEAN_CTL_OPEN_MEM). Returns NULL on failure (not ERR_PTR). Process ctx.
- */
 void *aegean_mem_acquire(const char *name, size_t size, u32 layout_ver,
 			 bool *reused);
 void  aegean_mem_put(void *addr);
 int   aegean_mem_destroy(const char *name);
 
-/* ==================== 5. Softirq-safe per-CPU slab ==================== */
+/* ==================== 7. Softirq-safe per-CPU slab ==================== */
 
 struct aegean_slab;
 
-/*
- * Create a bounded softirq-safe object pool with per-CPU lockless fast-path
- * freelists. pcpu_cache == 0 uses a sensible default (32). Process ctx only.
- * Returns ERR_PTR(-errno) on failure.
- */
 struct aegean_slab *aegean_slab_create(const char *name, size_t obj_size,
 				       u32 max_objs, u32 pcpu_cache);
-/* Safe in softirq / hardirq / process context; never sleeps; NULL when full. */
 void *aegean_slab_alloc(struct aegean_slab *slab);
 void  aegean_slab_free(struct aegean_slab *slab, void *obj);
-/* Process context only. */
 void  aegean_slab_destroy(struct aegean_slab *slab);
 
-/* ==================== 6. Bidirectional zero-copy RingBuf ==================== */
+/* ==================== 8. Bidirectional zero-copy RingBuf ==================== */
 
-/* Submit flags (aegean_rb_submit) */
-#define AEGEAN_RB_F_AUTO_WAKEUP		0x00U	/* Wake poll/epoll if ring was empty */
-#define AEGEAN_RB_F_FORCE_WAKEUP	0x01U	/* Always wake poll/epoll waiters */
-#define AEGEAN_RB_F_NO_WAKEUP		0x02U	/* Suppress wakeup (batching) */
+#define AEGEAN_RB_F_AUTO_WAKEUP		0x00U
+#define AEGEAN_RB_F_FORCE_WAKEUP	0x01U
+#define AEGEAN_RB_F_NO_WAKEUP		0x02U
 
 struct aegean_ringbuf;
 
-/*
- * Create a named zero-copy ring buffer (direction: AEGEAN_RB_K2U or AEGEAN_RB_U2K).
- * data_size must be a power of 2 in [PAGE_SIZE, 64MB]. Userspace opens it via
- * /dev/aegean_ctl (AEGEAN_CTL_OPEN_RINGBUF) for mmap + poll/epoll.
- * Returns ERR_PTR(-errno) on failure. Process ctx only.
- */
 struct aegean_ringbuf *aegean_rb_create(const char *name, u32 data_size,
 					u32 direction);
-
-/* Kernel producer -> User consumer (AEGEAN_RB_K2U). Safe in softirq/process. */
 int  aegean_rb_submit(struct aegean_ringbuf *rb, const void *data, u32 len,
 		      u32 flags);
-
-/* User producer -> Kernel consumer (AEGEAN_RB_U2K). Safe in softirq/process. */
 typedef void (*aegean_rb_consume_fn)(const void *data, u32 len, void *ctx);
 int  aegean_rb_consume(struct aegean_ringbuf *rb, aegean_rb_consume_fn fn,
 		       void *ctx, u32 max_records);
-
-/* Detach name and drop plugin reference (memory frees after last user FD closes). */
 void aegean_rb_destroy(struct aegean_ringbuf *rb);
 
-/* ==================== 7. Generic object local storage ==================== */
+/* ==================== 9. Generic object local storage ==================== */
 
 enum aegean_obj_type {
-	AEGEAN_OBJ_TASK = 1,	/* key: struct task_struct * (cleaned on task free) */
-	AEGEAN_OBJ_SK,		/* key: struct sock *        (cleaned on __sk_destruct) */
-	AEGEAN_OBJ_INODE,	/* key: struct inode *       (cleaned on destroy_inode) */
-	AEGEAN_OBJ_CGRP,	/* key: struct cgroup *      (cleaned on cgroup destroy) */
+	AEGEAN_OBJ_TASK = 1,
+	AEGEAN_OBJ_SK,
+	AEGEAN_OBJ_INODE,
+	AEGEAN_OBJ_CGRP,
 	AEGEAN_OBJ_TYPE_MAX,
 };
 
 struct aegean_obj_storage;
-
-/* Optional destructor called before freeing a value (may run in atomic/RCU ctx!) */
 typedef void (*aegean_obj_dtor_fn)(void *val, void *priv);
 
-/*
- * Create a per-object local storage table backed by rhashtable with automatic
- * kernel object destruction cleanup. max_entries == 0 means unbounded.
- * Returns ERR_PTR(-errno) on failure. Process ctx only.
- */
 struct aegean_obj_storage *
 aegean_obj_storage_create(const char *name, enum aegean_obj_type type,
 			  size_t value_size, u32 max_entries,
 			  aegean_obj_dtor_fn dtor, void *dtor_priv);
-
-/*
- * Lookup (or atomically allocate zero-initialized value if create == true).
- * Safe in softirq and process ctx. Caller MUST hold rcu_read_lock() while
- * dereferencing the returned pointer! Returns NULL if not found / OOM / full.
- */
 void *aegean_obj_storage_get(struct aegean_obj_storage *st,
 			     const void *obj_ptr, bool create);
-
-/* Remove entry for obj_ptr (0 on success, -ENOENT if absent). Softirq/process safe. */
 int   aegean_obj_storage_del(struct aegean_obj_storage *st,
 			     const void *obj_ptr);
-
-/* Destroy storage, purge all remaining entries, and unhook destructor. Process ctx. */
 void  aegean_obj_storage_destroy(struct aegean_obj_storage *st);
 
-/* ==================== 8. Stack trace helpers ==================== */
+/* ==================== 10. Stack trace helpers ==================== */
 
-/* Capture kernel stack trace (wraps stack_trace_save). Softirq/process safe. */
 u32 aegean_stack_trace_kernel(unsigned long *entries, u32 max_entries, u32 skip);
-
-/* Capture current task's user FP stack trace via nofault copy. Softirq/process safe. */
 u32 aegean_stack_trace_user(unsigned long *entries, u32 max_entries);
 
-/* ==================== 9. Managed async timers & workqueue ==================== */
+/* ==================== 11. Managed async timers & workqueue ==================== */
 
 enum aegean_timer_act {
-	AEGEAN_TIMER_NORESTART = 0,	/* One-shot: stop after this callback */
-	AEGEAN_TIMER_RESTART,		/* Periodic: re-arm after interval_ns */
+	AEGEAN_TIMER_NORESTART = 0,
+	AEGEAN_TIMER_RESTART,
 };
 
-#define AEGEAN_TIMER_F_SOFTIRQ		0x00U	/* Default: run in hrtimer softirq */
-#define AEGEAN_TIMER_F_SLEEPABLE	0x01U	/* Dispatch to sleepable workqueue */
+#define AEGEAN_TIMER_F_SOFTIRQ		0x00U
+#define AEGEAN_TIMER_F_SLEEPABLE	0x01U
 
 struct aegean_timer;
-
 typedef enum aegean_timer_act (*aegean_timer_fn)(struct aegean_timer *timer,
 						 void *priv);
 
@@ -312,11 +416,10 @@ int  aegean_timer_start(struct aegean_timer *timer, u64 delay_ns,
 void aegean_timer_stop(struct aegean_timer *timer);
 void aegean_timer_destroy(struct aegean_timer *timer);
 
-#define AEGEAN_WQ_F_NORMAL		0x00U	/* Standard sleepable workqueue */
-#define AEGEAN_WQ_F_HIGHPRI		0x01U	/* High-priority sleepable workqueue */
+#define AEGEAN_WQ_F_NORMAL		0x00U
+#define AEGEAN_WQ_F_HIGHPRI		0x01U
 
 struct aegean_work;
-
 typedef void (*aegean_work_fn)(struct aegean_work *work, void *priv);
 
 struct aegean_work *aegean_work_create(struct aegean_handle *owner,
@@ -327,15 +430,9 @@ int  aegean_work_schedule_on(struct aegean_work *work, int cpu);
 void aegean_work_flush(struct aegean_work *work);
 void aegean_work_destroy(struct aegean_work *work);
 
-/* ==================== 10. Control handlers (/dev/aegean_ctl) ==================== */
+/* ==================== 12. Control handlers (/dev/aegean_ctl) ==================== */
 
 struct aegean_ctl_handle;
-
-/*
- * Sleepable process-context callback invoked by userspace ioctl(AEGEAN_CTL_CALL)
- * (equivalent to BPF_PROG_TYPE_SYSCALL). *out_len holds capacity on entry and
- * should be set to bytes written on return.
- */
 typedef int (*aegean_ctl_fn)(const void *in_buf, size_t in_len,
 			     void *out_buf, size_t *out_len,
 			     void *priv);
@@ -345,7 +442,7 @@ struct aegean_ctl_handle *aegean_ctl_register(const char *name,
 					      void *priv);
 void aegean_ctl_unregister(struct aegean_ctl_handle *h);
 
-/* ==================== 11. Kernel object iterators (/proc/aegean/iter) ==================== */
+/* ==================== 13. Kernel object iterators (/proc/aegean/iter) ==================== */
 
 struct aegean_iter_handle;
 
@@ -356,17 +453,13 @@ struct aegean_iter_ops {
 	int   (*show)(struct seq_file *m, void *v, void *priv);
 };
 
-/* Register a seq_file iterator at /proc/aegean/iter/<name>. Process ctx only. */
 struct aegean_iter_handle *
 aegean_iter_register(const char *name, const struct aegean_iter_ops *ops,
 		     void *priv);
-
-/* Register a single-shot iterator at /proc/aegean/iter/<name>. Process ctx only. */
 struct aegean_iter_handle *
 aegean_iter_register_single(const char *name,
 			    int (*show)(struct seq_file *m, void *priv),
 			    void *priv);
-
 void aegean_iter_unregister(struct aegean_iter_handle *h);
 
 #endif /* _AEGEAN_H_ */

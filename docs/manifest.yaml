@@ -1,4 +1,4 @@
-version: 3
+version: 4
 mechanism_layer: aegean
 header_root: include/aegean.h
 uapi_header: include/aegean_uapi.h
@@ -15,10 +15,7 @@ modules:
     header: include/aegean.h
     doc: docs/modules/slot.md
     reference: tests/selftest.c
-    replaces_ebpf:
-      - mprog / TCX multi-program priority chains
-      - EXT / freplace atomic hot-replace
-      - netns / cgroup scope filtering
+    replaces_ebpf: [mprog, TCX, EXT/freplace, netns/cgroup scope]
     limits:
       max_chain_entries_per_slot: 16
       max_name_bytes: 63
@@ -29,9 +26,7 @@ modules:
     header: include/aegean.h
     doc: docs/modules/async.md
     reference: tests/selftest.c
-    replaces_ebpf:
-      - bpf_timer (adds AEGEAN_TIMER_F_SLEEPABLE superset)
-      - bpf_wq
+    replaces_ebpf: [bpf_timer, bpf_wq]
 
   - name: mem
     api_prefix: aegean_mem_
@@ -40,13 +35,8 @@ modules:
     uapi_ioctl: AEGEAN_CTL_OPEN_MEM
     doc: docs/modules/mem.md
     reference: tests/selftest.c
-    replaces_ebpf:
-      - BPF_MAP_TYPE_ARENA
-      - BPF_MAP_TYPE_ARRAY
-      - BPF_MAP_TYPE_HASH
-      - BPF_MAP_TYPE_LRU_HASH
+    replaces_ebpf: [ARENA, ARRAY, HASH, LRU_HASH]
     backing: vmalloc_user
-    dma_capable: false
     userspace_mmap: true
 
   - name: slab
@@ -56,23 +46,16 @@ modules:
     doc: docs/modules/slab.md
     reference: tests/selftest.c
     callbacks_safe_in: softirq_hardirq_process
-    sleepable: false
 
   - name: ringbuf
     api_prefix: aegean_rb_
     status: stable
     header: include/aegean.h
-    uapi_header: include/aegean_uapi.h
     uapi_ioctl: AEGEAN_CTL_OPEN_RINGBUF
     doc: docs/modules/ringbuf.md
     reference: tests/selftest.c
-    replaces_ebpf:
-      - BPF_MAP_TYPE_RINGBUF
-      - BPF_MAP_TYPE_PERF_EVENT_ARRAY
-      - BPF_MAP_TYPE_USER_RINGBUF
+    replaces_ebpf: [RINGBUF, PERF_EVENT_ARRAY, USER_RINGBUF]
     directions: [AEGEAN_RB_K2U, AEGEAN_RB_U2K]
-    userspace_mmap: true
-    poll_epoll: true
 
   - name: obj_storage
     api_prefix: aegean_obj_storage_ / aegean_stack_trace_
@@ -80,14 +63,7 @@ modules:
     header: include/aegean.h
     doc: docs/modules/obj_storage.md
     reference: tests/selftest.c
-    replaces_ebpf:
-      - BPF_MAP_TYPE_TASK_STORAGE
-      - BPF_MAP_TYPE_SK_STORAGE
-      - BPF_MAP_TYPE_INODE_STORAGE
-      - BPF_MAP_TYPE_CGRP_STORAGE
-      - BPF_MAP_TYPE_STACK_TRACE
-    object_types: [AEGEAN_OBJ_TASK, AEGEAN_OBJ_SK, AEGEAN_OBJ_INODE, AEGEAN_OBJ_CGRP]
-    auto_cleanup: true
+    replaces_ebpf: [TASK_STORAGE, SK_STORAGE, INODE_STORAGE, CGRP_STORAGE, STACK_TRACE]
 
   - name: ctl_iter
     api_prefix: aegean_ctl_ / aegean_iter_
@@ -97,11 +73,7 @@ modules:
     cli: tools/aegeanctl.py
     doc: docs/modules/ctl.md
     reference: tests/selftest.c
-    replaces_ebpf:
-      - bpf_link FD auto-detach on process exit / kill -9
-      - BPF_PROG_TYPE_SYSCALL
-      - bpf_iter (/proc/aegean/iter)
-      - bpftool
+    replaces_ebpf: [bpf_link FD, SYSCALL, bpf_iter, bpftool]
 
   - name: dgram
     hook_type: AEGEAN_HOOK_SOCK_DGRAM
@@ -109,15 +81,8 @@ modules:
     header: include/aegean.h
     doc: docs/modules/dgram.md
     reference: tests/selftest.c
-    replaces_ebpf:
-      - XDP (L4 UDP datagram offload & 1-to-N fan-out)
-      - SK_SKB (UDP)
-      - SOCKET_FILTER (UDP port)
-    limits:
-      tx_copy_max_bytes: 2048
-      existing_sock_scan_max: 256
-      ip_family: IPv4_only
-      netns: init_net_only
+    replaces_ebpf: [XDP (L4 UDP), SK_SKB (UDP)]
+    multi_netns: true
 
   - name: stream
     hook_type: AEGEAN_HOOK_SOCK_STREAM
@@ -125,12 +90,22 @@ modules:
     header: include/aegean.h
     doc: docs/modules/stream.md
     reference: tests/selftest.c
-    replaces_ebpf:
-      - SK_SKB (TCP)
-      - SK_MSG (TCP observer)
-    limits:
-      rx_peek_max_bytes: 8192
-      inline_reply_bytes: 2048
-      tx_copy_max_bytes: 8192
-      ip_family: IPv4_and_IPv6
-      existing_conns: new_accept_only
+    replaces_ebpf: [SK_SKB (TCP), SK_MSG, SOCKMAP, SOCKHASH]
+    features: [on_close, aegean_stream_send, aegean_stream_connect_v4, multi_netns]
+
+  - name: sock_ext
+    hook_types: [AEGEAN_HOOK_SOCK_OPS, AEGEAN_HOOK_SOCK_FILTER, AEGEAN_HOOK_REUSEPORT]
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/sock_ext.md
+    reference: tests/selftest.c
+    replaces_ebpf: [SOCK_OPS, SOCKET_FILTER, SK_REUSEPORT, REUSEPORT_SOCKARRAY]
+
+  - name: net_pkt
+    hook_types: [AEGEAN_HOOK_PKT, AEGEAN_HOOK_LWT, AEGEAN_HOOK_RX_HANDLER]
+    status: stable
+    header: include/aegean.h
+    doc: docs/modules/net_pkt.md
+    reference: tests/selftest.c
+    replaces_ebpf: [SCHED_CLS, SCHED_ACT, NETFILTER, LWT_IN/OUT/XMIT/SEG6LOCAL, FLOW_DISSECTOR, DEVMAP, CPUMAP]
+    helpers: [aegean_pkt_clone_xmit, aegean_pkt_redirect_dev, aegean_pkt_redirect_cpu, aegean_pkt_flow_dissect, aegean_pkt_l4_csum_update, aegean_lwt_encap_ip4]

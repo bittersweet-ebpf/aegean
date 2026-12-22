@@ -347,6 +347,126 @@ def run_phase1_userspace_tests():
         os.close(ctl_fd)
 
 
+def run_phase2_userspace_tests(tcp_srv):
+    ctl_fd = os.open(ctl.DEV_PATH, os.O_RDWR)
+    flt_srv = None
+    rw_srv = None
+    rp_socks = []
+    ns_name = "aegean_p2_ns"
+    try:
+        # 1. TCP cross-connection send/mirror + on_close + kernel active connect
+        c_dst = socket.create_connection(("127.0.0.1", STREAM_PORT), timeout=2.0)
+        c_dst.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        c_dst.sendall(b"REG_DST\n")
+        assert recv_exact_lines(c_dst, 1) == ["DST_OK"]
+
+        c_src = socket.create_connection(("127.0.0.1", STREAM_PORT), timeout=2.0)
+        c_src.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        c_src.sendall(b"MIRROR:HELLO\n")
+        assert recv_exact_lines(c_src, 1) == ["SRC_OK"]
+        assert recv_exact_lines(c_dst, 1) == ["MIRRORED:HELLO"]
+        c_src.close()
+        c_dst.close()
+        time.sleep(0.05)
+
+        tcp_srv.received_lines.clear()
+        cres = ctl_call(ctl_fd, "selftest_p2_ctl", b"CONNECT")
+        assert cres.startswith("connected="), f"active connect failed: {cres}"
+        time.sleep(0.05)
+        assert "BACKEND_PING" in tcp_srv.received_lines, (
+            f"kernel active connect payload not seen: {tcp_srv.received_lines}"
+        )
+        print(f"      OK: TCP cross-conn mirror, on_close & active connect ({cres})")
+
+        # 2. SOCK_FILTER (UDP allow vs drop)
+        flt_port = DGRAM_PORT + 5
+        flt_srv = DummyUDPServer(flt_port)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.3)
+        s.sendto(b"ALLOW", ("127.0.0.1", flt_port))
+        assert s.recvfrom(4096)[0] == b"SLOW:ALLOW"
+        s.sendto(b"BLOCK_ME", ("127.0.0.1", flt_port))
+        blocked = False
+        try:
+            s.recvfrom(4096)
+        except socket.timeout:
+            blocked = True
+        s.close()
+        assert blocked, "SOCK_FILTER failed to drop BLOCK_ME"
+        print("      OK: SOCK_FILTER allow/drop passed")
+
+        # 3. REUSEPORT custom steering between 2 SO_REUSEPORT UDP sockets
+        rp_port = DGRAM_PORT + 6
+        for _ in range(2):
+            rs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            rs.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            rs.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            rs.bind(("127.0.0.1", rp_port))
+            rs.settimeout(0.5)
+            rp_socks.append(rs)
+
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for idx, tag in ((0, b"TO0_pkt"), (1, b"TO1_pkt")):
+            for _ in range(5):
+                tx.sendto(tag, ("127.0.0.1", rp_port))
+            for _ in range(5):
+                data, _ = rp_socks[idx].recvfrom(1024)
+                assert data == tag, f"reuseport steered wrong data: {data}"
+        tx.close()
+        print("      OK: REUSEPORT deterministic steering passed (5+5 pkts)")
+
+        # 4. L3 PKT flow_dissect + in-place rewrite + csum update + LWT encap_ip4
+        rw_port = DGRAM_PORT + 7
+        rw_srv = DummyUDPServer(rw_port)
+        s2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s2.settimeout(1.0)
+        s2.sendto(b"REWRITE_ME", ("127.0.0.1", rw_port))
+        got = s2.recvfrom(4096)[0]
+        s2.close()
+        assert got == b"SLOW:REWRITTEN!", f"L3 rewrite failed: {got}"
+        eres = ctl_call(ctl_fd, "selftest_p2_ctl", b"ENCAP_TEST")
+        assert eres == "encap_ok", f"LWT encap_ip4 failed: {eres}"
+        print("      OK: L3 PKT flow_dissect + rewrite + csum + LWT encap passed")
+
+        # 5. Multi-netns isolation: init_net gets INIT_NS, new ip netns gets OTHER_NS
+        assert udp_exchange(b"NSCHECK") == b"INIT_NS"
+        run(f"ip netns del {ns_name} 2>/dev/null || true")
+        run(f"ip netns add {ns_name}")
+        run(f"ip netns exec {ns_name} ip link set lo up")
+        ns_py = (
+            "import socket; "
+            f"srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+            f"srv.bind(('127.0.0.1', {DGRAM_PORT})); "
+            f"cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+            "cli.settimeout(1.5); "
+            f"cli.sendto(b'NSCHECK', ('127.0.0.1', {DGRAM_PORT})); "
+            "print(cli.recvfrom(1024)[0].decode()); "
+            "cli.close(); srv.close()"
+        )
+        ns_out = run(["ip", "netns", "exec", ns_name, sys.executable, "-c", ns_py]).stdout.strip()
+        assert ns_out == "OTHER_NS", f"multi-netns isolation failed: {ns_out!r}"
+
+        st = ctl_call(ctl_fd, "selftest_p2_ctl", b"STATS")
+        m = re.match(
+            r"closes=(\d+) sock_ops=(\d+) l3_rw=(\d+) l2=(\d+) initns=(\d+) otherns=(\d+)",
+            st,
+        )
+        assert m, f"bad phase2 stats: {st}"
+        closes, sock_ops, l3_rw, l2_hits, initns, otherns = map(int, m.groups())
+        assert closes >= 2 and sock_ops >= 2 and l3_rw >= 1 and l2_hits >= 1, st
+        assert initns >= 1 and otherns >= 1, st
+        print(f"      OK: multi-netns + L2/L3 + SOCK_OPS verified ({st})")
+    finally:
+        run(f"ip netns del {ns_name} 2>/dev/null || true", check=False)
+        for rs in rp_socks:
+            rs.close()
+        if rw_srv is not None:
+            rw_srv.close()
+        if flt_srv is not None:
+            flt_srv.close()
+        os.close(ctl_fd)
+
+
 def main():
     if os.geteuid() != 0:
         os.execvp("sudo", ["sudo", sys.executable] + sys.argv)
@@ -358,17 +478,17 @@ def main():
         rmmod_if_loaded("aegean")
         run("dmesg -C", check=False)
 
-        print("[1/9] Loading aegean.ko ...")
+        print("[1/10] Loading aegean.ko ...")
         run(f"insmod {CORE_KO}")
         assert lsmod_has("aegean")
         status = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "SOCK_DGRAM + SOCK_STREAM" in status, status
 
-        print("[2/9] Starting dummy UDP/TCP servers bound before plugin load ...")
+        print("[2/10] Starting dummy UDP/TCP servers bound before plugin load ...")
         udp_srv = DummyUDPServer(DGRAM_PORT)
         tcp_srv = DummyTCPServer(STREAM_PORT)
 
-        print("[3/9] Loading selftest.ko (v1) ...")
+        print("[3/10] Loading selftest.ko (v1) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
 
         print("      Testing SOCK_DGRAM PASS / REPLY / DROP / 1-to-N emit ...")
@@ -424,7 +544,7 @@ def main():
         assert recv_exact_lines(c, 1) == ["FAST_OK"]
         print("      OK: stream verdicts and pipelining passed")
 
-        print("[4/9] Unloading selftest while UDP socket and TCP connection stay open ...")
+        print("[4/10] Unloading selftest while UDP socket and TCP connection stay open ...")
         run("rmmod selftest")
         assert udp_exchange(b"PING") == b"SLOW:PING"
         c.sendall(b"AFTER_UNLOAD\n")
@@ -435,7 +555,7 @@ def main():
         dbg = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "selftest_state" in dbg, f"persistent mem missing:\n{dbg}"
 
-        print("[5/9] Reloading selftest (mem reuse + hot-swap + stress) ...")
+        print("[5/10] Reloading selftest (mem reuse + hot-swap + stress) ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_hotswap=1 stress_iters=100 destroy_mem_on_exit=1"
@@ -472,7 +592,7 @@ def main():
             f"unexpected stream counters: tx={stream_tx} v2={stream_v2}"
         )
 
-        print("[6/9] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
+        print("[6/10] Binding a fresh UDP socket after plugin load (kretprobe path) ...")
         run(f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT}")
         late = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         late.bind(("127.0.0.1", DGRAM_PORT + 10))
@@ -485,7 +605,7 @@ def main():
         print("      OK: late UDP bind intercepted")
         run("rmmod selftest")
 
-        print("[7/9] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
+        print("[7/10] Testing Phase 0: multi-policy chains, EXCL, scope filter & managed timer/wq drain ...")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
             f"test_phase0=1 destroy_mem_on_exit=1"
@@ -516,7 +636,7 @@ def main():
         assert "phase0 async+excl passed" in p0_log, f"phase0 async+excl check missing:\n{p0_log}"
         print("      OK: multi-policy chains, scope filter, EXCL, and timer/wq drain passed")
 
-        print("[8/9] Testing Phase 1: mem mmap, slab, bidirectional ringbuf, obj_storage, iter & kill -9 FD link ...")
+        print("[8/10] Testing Phase 1: mem mmap, slab, bidirectional ringbuf, obj_storage, iter & kill -9 FD link ...")
         run("rmmod selftest")
         run(
             f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
@@ -524,7 +644,15 @@ def main():
         )
         run_phase1_userspace_tests()
 
-        print("[9/9] Unloading aegean.ko and checking dmesg ...")
+        print("[9/10] Testing Phase 2: net_sock (mirror/connect/ops/filter/reuseport) & net_pkt (L2/L3/LWT/netns) ...")
+        run("rmmod selftest")
+        run(
+            f"insmod {TEST_KO} dgram_port={DGRAM_PORT} stream_port={STREAM_PORT} "
+            f"test_phase2=1 destroy_mem_on_exit=1"
+        )
+        run_phase2_userspace_tests(tcp_srv)
+
+        print("[10/10] Unloading aegean.ko and checking dmesg ...")
         run("rmmod selftest")
         status_after = run("cat /sys/kernel/debug/aegean/status").stdout
         assert "active_timers=0" in status_after and "active_works=0" in status_after, (

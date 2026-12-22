@@ -525,6 +525,43 @@ void aegean_hook_unregister(struct aegean_handle *h)
 }
 EXPORT_SYMBOL_GPL(aegean_hook_unregister);
 
+struct net *aegean_get_net_by_inum(u32 netns_inum)
+{
+	struct net *net, *found = NULL;
+
+	if (netns_inum == 0)
+		return get_net(&init_net);
+
+	rcu_read_lock();
+	for_each_net_rcu(net) {
+		if (net->ns.inum == netns_inum) {
+			found = maybe_get_net(net);
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return found;
+}
+
+struct aegean_slot *aegean_slot_get_by_name(const char *name,
+					    enum aegean_hook_type type)
+{
+	struct aegean_slot *slot;
+
+	if (!name || !name[0])
+		return NULL;
+
+	mutex_lock(&slot_mutex);
+	slot = aegean_slot_find_locked(name);
+	if (slot && (type == 0 || slot->type == type) &&
+	    refcount_inc_not_zero(&slot->refcnt)) {
+		mutex_unlock(&slot_mutex);
+		return slot;
+	}
+	mutex_unlock(&slot_mutex);
+	return NULL;
+}
+
 /* ==================== Control-plane slot queries & detach ==================== */
 
 u32 aegean_slot_count(void)

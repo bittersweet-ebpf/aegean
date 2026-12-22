@@ -11,10 +11,9 @@
   - 返回 `PASSTHROUGH` 时唤醒用户态 `poll`/`recvmsg`，并在用户态完成对应 `sendmsg()` 前保持对后续报文的透传控制，保证请求-响应严格按序；
   - 内核持有连接期间（无待处理透传），用户态 `poll` 会屏蔽 `EPOLLIN`/`EPOLLRDNORM`/`EPOLLPRI`，`recvmsg` 会等待或返回 `-EAGAIN`。
 - **当前不支持的范围**：
-  - **仅挂载注册后新 `accept()` 的连接**，不会回溯接管注册前已建立的旧 TCP 连接。
+  - **仅挂载注册后新 `accept()` 的连接**（以及经 `aegean_stream_connect_v4()` 主动建立的出站连接），不会回溯接管注册前已建立的旧 TCP 连接。
   - 同一 TCP 端口通过同一个 `slot_name` 支持**最多 16 个多策略优先级链**（详见 [slot.md](slot.md)）；不同 `slot_name` 绑定同一端口返回 `-EADDRINUSE`。
-  - 支持条目级 `scope` 过滤（`AEGEAN_SCOPE_F_NETNS` / `AEGEAN_SCOPE_F_CGROUP`）；返回 `AEGEAN_STREAM_PASSTHROUGH` 时继续执行链中下一个策略，返回 `CONSUME_*`/`NEED_MORE` 立即短路。
-  - 当前无 `on_close` 连接断开回调（见第 4 节 `conn_priv` 注意事项）。
+  - 支持跨连接转发/镜像（`aegean_stream_send()`）、内核主动建连（`aegean_stream_connect_v4()`）、断连回调（`on_close`）与多 `netns` 隔离（`sctx->netns_inum` + `scope` 过滤）；返回 `AEGEAN_STREAM_PASSTHROUGH` 时继续执行链中下一个策略，返回 `CONSUME_*`/`NEED_MORE` 立即短路。
 
 ---
 
@@ -39,8 +38,19 @@ struct aegean_stream_verdict {
 struct aegean_stream_ctx {
     u64   conn_id;                 /* 单调递增的全局唯一连接 ID（从 1 开始） */
     void *conn_priv;               /* 插件私有字段，初始为 NULL */
+    u32   netns_inum;              /* 当前连接所属网络命名空间 inode */
 };
+
+/* 跨连接转发 & 1-to-N 镜像发送（softirq on_rx 内与进程上下文均可调用！） */
+int aegean_stream_send(u64 conn_id, const void *buf, size_t len);
+
+/* 内核主动建立 IPv4 TCP 出站连接并挂入指定 stream 槽位（返回 conn_id > 0 或 -errno；进程上下文） */
+s64 aegean_stream_connect_v4(const char *slot_name, __be32 daddr, __be16 dport,
+                             u32 netns_inum);
+int aegean_stream_close_conn(u64 conn_id);
 ```
+
+- **断连回调 `desc.stream.on_close(sctx, priv)`**（可选）：在连接关闭或槽位卸载分离连接时触发（进程上下文、持有 `rcu_read_lock()`，严禁睡眠），可用于安全释放挂在 `sctx->conn_priv` 上的每连接状态。
 
 - **字节序提醒**：`desc.stream.port` 为 **主机字节序（`u16`，非 0）**。
 - **批量合并消费**：若 `buf` 中已包含多个 pipelined 请求，插件可一次解析多个请求，将 `consume_len` 设为整批长度并将合并后的响应放入 `reply_buf` 一次性返回，显著降低 worker 往返次数。
@@ -65,9 +75,10 @@ struct aegean_stream_ctx {
   - `aegean.ko` 在 `on_rx()` 返回后、仍处于同一 CPU `local_bh_disable()` 保护下立刻拷贝 `reply_buf`（`<= 2048B` 拷入连接内联缓冲，`> 2048B` 使用 `GFP_ATOMIC` 动态分配后拷贝）。
   - **✅ 安全**：使用 `DEFINE_PER_CPU(...)` 静态缓冲、持久 `aegean_mem` 或静态常量。
   - **❌ 危险**：返回 `on_rx()` 内部的局部栈变量（`on_rx` 返回后栈帧已销毁）。
-- **`sctx->conn_priv` 生命周期注意**：
-  - 当前接口**尚未提供 `on_close` 断连回调**。切勿直接把无回收机制的 `kmalloc` 指针挂在 `conn_priv` 上，否则连接关闭时会内存泄漏。
-  - 推荐做法：把 `conn_priv` 用作整型/位标记，或按 `sctx->conn_id` 索引固定容量/LRU 状态表。
+- **`sctx->conn_priv` 生命周期**：
+  - 可在 `desc.stream.on_close` 回调中确定性释放每连接分配的私有资源（如 `aegean_slab_free` / `kfree`），注意 `on_close` 持有 `rcu_read_lock()` 严禁睡眠。
+- **`aegean_stream_send()` 发送行为**：
+  - 在进程上下文调用时直接在 `lock_sock(sk)` 下同步发送；在 `on_rx` 等 softirq/原子上下文调用时，自动拷贝载荷并派发到高优先级 per-CPU 工作队列异步发送，可无阻塞实现跨连接转发与 `1→N` 镜像。
 - **热替换与不断流卸载**：
   - 同 `slot_name` + 同 `port` 再次 `aegean_hook_register()` 可原子切换到新回调，**已有活跃连接无感知切换，不断流**；随后调用 `aegean_hook_unregister(old_h)`。
   - 注销活跃槽位时，`aegean.ko` 自动还原所有活跃连接的原生 `sk_data_ready`/`sk_prot`/`ops`，唤醒用户态并排空 workqueue 与 `percpu_ref`，**`rmmod` 不会卡死已建连的 TCP 连接**。
