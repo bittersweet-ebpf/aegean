@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
-obj-m := aegean.o
+# Core runtime + modular domain backends (all symbols merged into core/Module.symvers)
+obj-m := aegean.o aegean_net.o aegean_trace.o aegean_sec.o
 
 aegean-y := \
 	main.o \
@@ -11,13 +12,22 @@ aegean-y := \
 	state/slab.o \
 	state/ringbuf.o \
 	state/obj_storage.o \
-	state/helpers.o \
+	state/helpers.o
+
+aegean_net-y := \
+	hook/net_mod.o \
 	hook/dgram.o \
 	hook/stream.o \
 	hook/sock_ext.o \
-	hook/net_pkt.o \
+	hook/net_pkt.o
+
+aegean_trace-y := \
+	hook/trace_mod.o \
 	hook/trace.o \
-	hook/klp.o \
+	hook/klp.o
+
+aegean_sec-y := \
+	hook/sec_mod.o \
 	hook/container_sec.o
 
 ccflags-y := -I$(src)/../include -I$(src) -Wall -Wextra -Wno-unused-parameter

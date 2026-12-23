@@ -1,6 +1,7 @@
-version: 6
+version: 7
+abi_version: 1
 mechanism_layer: aegean
-header_root: include/aegean.h
+umbrella_header: include/aegean.h
 uapi_header: include/aegean_uapi.h
 utrace_header: tools/aegean_utrace.h
 ctl_device: /dev/aegean_ctl
@@ -9,132 +10,155 @@ cli_tool: tools/aegeanctl.py
 symvers: build/core/Module.symvers
 status_file: /sys/kernel/debug/aegean/status
 
+kernel_modules:
+  core: build/core/aegean.ko
+  net: build/core/aegean_net.ko
+  trace: build/core/aegean_trace.ko
+  sec: build/core/aegean_sec.ko
+
 modules:
   - name: slot
+    kmod: aegean.ko
     api_prefix: aegean_hook_
     status: stable
-    header: include/aegean.h
+    header: include/aegean/core.h
     doc: docs/modules/slot.md
-    reference: tests/selftest.c
+    example: examples/core_async/ex_async.c
+    test: tests/test_core.py
     replaces_ebpf: [mprog, TCX, EXT/freplace, netns/cgroup scope]
-    limits:
-      max_chain_entries_per_slot: 16
-      max_name_bytes: 63
 
   - name: async
+    kmod: aegean.ko
     api_prefix: aegean_timer_ / aegean_work_
     status: stable
-    header: include/aegean.h
+    header: include/aegean/core.h
     doc: docs/modules/async.md
-    reference: tests/selftest.c
+    example: examples/core_async/ex_async.c
+    test: tests/test_core.py
     replaces_ebpf: [bpf_timer, bpf_wq]
 
   - name: mem
+    kmod: aegean.ko
     api_prefix: aegean_mem_
     status: stable
-    header: include/aegean.h
+    header: include/aegean/state.h
     uapi_ioctl: AEGEAN_CTL_OPEN_MEM
     doc: docs/modules/mem.md
-    reference: tests/selftest.c
+    example: examples/core_async/ex_async.c
+    test: tests/test_core.py
     replaces_ebpf: [ARENA, ARRAY, HASH, LRU_HASH]
-    backing: vmalloc_user
-    userspace_mmap: true
 
   - name: slab
+    kmod: aegean.ko
     api_prefix: aegean_slab_
     status: stable
-    header: include/aegean.h
+    header: include/aegean/state.h
     doc: docs/modules/slab.md
-    reference: tests/selftest.c
-    callbacks_safe_in: softirq_hardirq_process
+    example: examples/state_ringbuf/ex_ringbuf.c
+    test: tests/test_core.py
 
   - name: ringbuf
+    kmod: aegean.ko
     api_prefix: aegean_rb_
     status: stable
-    header: include/aegean.h
+    header: include/aegean/state.h
     uapi_ioctl: AEGEAN_CTL_OPEN_RINGBUF
     doc: docs/modules/ringbuf.md
-    reference: tests/selftest.c
+    example: examples/state_ringbuf/ex_ringbuf.c
+    test: tests/test_core.py
     replaces_ebpf: [RINGBUF, PERF_EVENT_ARRAY, USER_RINGBUF]
-    directions: [AEGEAN_RB_K2U, AEGEAN_RB_U2K]
 
   - name: obj_storage
+    kmod: aegean.ko
     api_prefix: aegean_obj_storage_ / aegean_stack_trace_
     status: stable
-    header: include/aegean.h
+    header: include/aegean/state.h
     doc: docs/modules/obj_storage.md
-    reference: tests/selftest.c
+    example: examples/state_ringbuf/ex_ringbuf.c
+    test: tests/test_core.py
     replaces_ebpf: [TASK_STORAGE, SK_STORAGE, INODE_STORAGE, CGRP_STORAGE, STACK_TRACE]
 
   - name: ctl_iter
+    kmod: aegean.ko
     api_prefix: aegean_ctl_ / aegean_iter_
     status: stable
-    header: include/aegean.h
+    header: include/aegean/core.h
     uapi_header: include/aegean_uapi.h
     cli: tools/aegeanctl.py
     doc: docs/modules/ctl.md
-    reference: tests/selftest.c
+    example: examples/state_ringbuf/ex_ringbuf.c
+    test: tests/test_core.py
     replaces_ebpf: [bpf_link FD, SYSCALL, bpf_iter, bpftool]
 
   - name: dgram
+    kmod: aegean_net.ko
     hook_type: AEGEAN_HOOK_SOCK_DGRAM
     status: stable
-    header: include/aegean.h
+    header: include/aegean/net.h
     doc: docs/modules/dgram.md
-    reference: tests/selftest.c
+    example: examples/net_dgram/ex_dgram.c
+    test: tests/test_net.py
     replaces_ebpf: [XDP (L4 UDP), SK_SKB (UDP)]
-    multi_netns: true
 
   - name: stream
+    kmod: aegean_net.ko
     hook_type: AEGEAN_HOOK_SOCK_STREAM
     status: stable
-    header: include/aegean.h
+    header: include/aegean/net.h
     doc: docs/modules/stream.md
-    reference: tests/selftest.c
+    example: examples/net_stream/ex_stream.c
+    test: tests/test_net.py
     replaces_ebpf: [SK_SKB (TCP), SK_MSG, SOCKMAP, SOCKHASH]
-    features: [on_close, aegean_stream_send, aegean_stream_connect_v4, multi_netns]
 
   - name: sock_ext
+    kmod: aegean_net.ko
     hook_types: [AEGEAN_HOOK_SOCK_OPS, AEGEAN_HOOK_SOCK_FILTER, AEGEAN_HOOK_REUSEPORT]
     status: stable
-    header: include/aegean.h
+    header: include/aegean/net.h
     doc: docs/modules/sock_ext.md
-    reference: tests/selftest.c
+    example: tests/test_net.c
+    test: tests/test_net.py
     replaces_ebpf: [SOCK_OPS, SOCKET_FILTER, SK_REUSEPORT, REUSEPORT_SOCKARRAY]
 
   - name: net_pkt
+    kmod: aegean_net.ko
     hook_types: [AEGEAN_HOOK_PKT, AEGEAN_HOOK_LWT, AEGEAN_HOOK_RX_HANDLER]
     status: stable
-    header: include/aegean.h
+    header: include/aegean/net.h
     doc: docs/modules/net_pkt.md
-    reference: tests/selftest.c
+    example: tests/test_net.c
+    test: tests/test_net.py
     replaces_ebpf: [SCHED_CLS, SCHED_ACT, NETFILTER, LWT_IN/OUT/XMIT/SEG6LOCAL, FLOW_DISSECTOR, DEVMAP, CPUMAP]
 
   - name: trace
+    kmod: aegean_trace.ko
     hook_types: [AEGEAN_HOOK_TRACEPOINT, AEGEAN_HOOK_FTRACE, AEGEAN_HOOK_KPROBE, AEGEAN_HOOK_PERF, AEGEAN_HOOK_UPROBE]
     status: stable
-    header: include/aegean.h
+    header: include/aegean/trace.h
     utrace_header: tools/aegean_utrace.h
     doc: docs/modules/trace.md
-    reference: tests/selftest.c
+    example: examples/trace_perf/ex_trace.c
+    test: tests/test_trace.py
     replaces_ebpf: [TRACEPOINT, RAW_TRACEPOINT, RAW_TRACEPOINT_WRITABLE, TRACING (fentry/MULTI), KPROBE, KRETPROBE, PERF_EVENT, UPROBE, URETPROBE]
 
   - name: fmod_ret
+    kmod: aegean_trace.ko
     hook_type: AEGEAN_HOOK_FMOD_RET
     api_helper: aegean_klp_enable
     status: stable
-    header: include/aegean.h
+    header: include/aegean/trace.h
     doc: docs/modules/fmod_ret.md
-    reference: tests/selftest.c
+    example: tests/test_trace.c
+    test: tests/test_trace.py
     replaces_ebpf: [TRACING (fmod_ret)]
-    safety_denylist: true
 
   - name: container_sec
+    kmod: aegean_sec.ko
     hook_types: [AEGEAN_HOOK_CGRP_SKB, AEGEAN_HOOK_CGRP_SOCK, AEGEAN_HOOK_SEC_FS]
     api_helper: aegean_audit_log
     status: stable
-    header: include/aegean.h
+    header: include/aegean/sec.h
     doc: docs/modules/container_sec.md
-    reference: tests/selftest.c
+    example: examples/sec_cgroup/ex_sec.c
+    test: tests/test_sec.py
     replaces_ebpf: [CGROUP_SKB, CGROUP_SOCK, CGROUP_SOCK_ADDR, CGROUP_SOCKOPT, CGROUP_DEVICE, CGROUP_SYSCTL, LSM (Track-1 FS/Audit)]
-    subtree_matching: true

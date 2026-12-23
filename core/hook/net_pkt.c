@@ -18,6 +18,7 @@
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/lwtunnel.h>
+#include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/netfilter.h>
@@ -643,6 +644,7 @@ static void pkt_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops pkt_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_PKT,
 	.name           = "PKT",
 	.validate       = pkt_validate,
@@ -890,6 +892,7 @@ static void lwt_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops lwt_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_LWT,
 	.name           = "LWT",
 	.validate       = lwt_validate,
@@ -1071,6 +1074,7 @@ static void rx_handler_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops rx_handler_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_RX_HANDLER,
 	.name           = "RX_HANDLER",
 	.validate       = rx_handler_validate,

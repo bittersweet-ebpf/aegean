@@ -5,6 +5,7 @@
 #include <linux/err.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
+#include <linux/module.h>
 #include <linux/nsproxy.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -73,6 +74,7 @@ int aegean_backend_register(const struct aegean_backend_ops *ops)
 	pr_info("registered backend '%s' (type=%d)\n", ops->name, ops->type);
 	return 0;
 }
+EXPORT_SYMBOL_GPL(aegean_backend_register);
 
 void aegean_backend_unregister(enum aegean_hook_type type)
 {
@@ -90,6 +92,7 @@ void aegean_backend_unregister(enum aegean_hook_type type)
 		pr_info("unregistered backend '%s' (type=%d)\n",
 			ops->name, type);
 }
+EXPORT_SYMBOL_GPL(aegean_backend_unregister);
 
 void aegean_backend_dump_all(struct seq_file *m)
 {
@@ -243,6 +246,7 @@ void aegean_slot_put(struct aegean_slot *slot)
 	if (refcount_dec_and_test(&slot->refcnt))
 		call_rcu(&slot->rcu, aegean_slot_free_rcu);
 }
+EXPORT_SYMBOL_GPL(aegean_slot_put);
 
 static struct aegean_slot *aegean_slot_find_locked(const char *name)
 {
@@ -434,9 +438,16 @@ struct aegean_handle *aegean_hook_register(const struct aegean_hook_desc *desc)
 	aegean_chain_fill_locked(new_chain, slot);
 	RCU_INIT_POINTER(slot->chain, new_chain);
 
-	err = ops->attach(slot);
-	if (err)
+	if (!try_module_get(ops->owner)) {
+		err = -ENODEV;
 		goto err_free_chain;
+	}
+
+	err = ops->attach(slot);
+	if (err) {
+		module_put(ops->owner);
+		goto err_free_chain;
+	}
 
 	slot->backend_attached = true;
 	list_add_tail(&slot->list, &slot_list);
@@ -487,6 +498,7 @@ void aegean_hook_unregister(struct aegean_handle *h)
 			if (slot->backend_attached) {
 				slot->ops->detach(slot);
 				slot->backend_attached = false;
+				module_put(slot->ops->owner);
 			}
 			if (!list_empty(&slot->list))
 				list_del_init(&slot->list);
@@ -542,6 +554,7 @@ struct net *aegean_get_net_by_inum(u32 netns_inum)
 	rcu_read_unlock();
 	return found;
 }
+EXPORT_SYMBOL_GPL(aegean_get_net_by_inum);
 
 struct aegean_slot *aegean_slot_get_by_name(const char *name,
 					    enum aegean_hook_type type)
@@ -561,6 +574,7 @@ struct aegean_slot *aegean_slot_get_by_name(const char *name,
 	mutex_unlock(&slot_mutex);
 	return NULL;
 }
+EXPORT_SYMBOL_GPL(aegean_slot_get_by_name);
 
 /* ==================== Control-plane slot queries & detach ==================== */
 
@@ -659,6 +673,7 @@ int aegean_slot_detach_by_name(const char *slot_name, const char *entry_name)
 		if (slot->backend_attached) {
 			slot->ops->detach(slot);
 			slot->backend_attached = false;
+			module_put(slot->ops->owner);
 		}
 		if (!list_empty(&slot->list))
 			list_del_init(&slot->list);

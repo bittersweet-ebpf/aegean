@@ -241,6 +241,7 @@ static void fmod_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops fmod_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_FMOD_RET,
 	.name           = "FMOD_RET",
 	.validate       = fmod_validate,

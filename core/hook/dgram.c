@@ -17,6 +17,7 @@
 #include <linux/ip.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/netfilter_netdev.h>
 #include <linux/rculist.h>
@@ -942,6 +943,7 @@ static void aegean_dgram_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops aegean_dgram_backend_ops = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_SOCK_DGRAM,
 	.name           = "SOCK_DGRAM",
 	.validate       = aegean_dgram_validate,

@@ -111,6 +111,7 @@ struct aegean_cb_chain {
 };
 
 struct aegean_backend_ops {
+	struct module        *owner;
 	enum aegean_hook_type type;
 	const char           *name;
 	int  (*validate)(const struct aegean_hook_desc *desc);

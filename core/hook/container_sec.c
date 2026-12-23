@@ -24,6 +24,7 @@
 #include <linux/kdev_t.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
+#include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/netfilter.h>
@@ -390,6 +391,7 @@ static void cgrp_skb_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops cgrp_skb_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_CGRP_SKB,
 	.name           = "CGRP_SKB",
 	.validate       = cgrp_skb_validate,
@@ -817,6 +819,7 @@ static void cgrp_sock_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops cgrp_sock_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_CGRP_SOCK,
 	.name           = "CGRP_SOCK",
 	.validate       = cgrp_sock_validate,
@@ -1130,6 +1133,7 @@ static void sec_fs_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops sec_fs_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_SEC_FS,
 	.name           = "SEC_FS",
 	.validate       = sec_fs_validate,

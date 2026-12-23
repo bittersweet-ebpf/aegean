@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: GPL-2.0
-obj-m := selftest.o
+obj-m := test_core.o test_net.o test_trace.o test_sec.o
 
 ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter

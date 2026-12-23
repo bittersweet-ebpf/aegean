@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
 #include <linux/list.h>
+#include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
@@ -199,6 +200,7 @@ static void sock_ops_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops sock_ops_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_SOCK_OPS,
 	.name           = "SOCK_OPS",
 	.validate       = sock_ops_validate,
@@ -438,6 +440,7 @@ static void sock_filter_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops sock_filter_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_SOCK_FILTER,
 	.name           = "SOCK_FILTER",
 	.validate       = sock_filter_validate,
@@ -715,6 +718,7 @@ static void reuseport_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops reuseport_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_REUSEPORT,
 	.name           = "REUSEPORT",
 	.validate       = reuseport_validate,

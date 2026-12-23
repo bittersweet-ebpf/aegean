@@ -16,6 +16,7 @@
 #include <linux/ftrace.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
+#include <linux/module.h>
 #include <linux/namei.h>
 #include <linux/perf_event.h>
 #include <linux/ptrace.h>
@@ -192,6 +193,7 @@ static void tp_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops tp_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_TRACEPOINT,
 	.name           = "TRACEPOINT",
 	.validate       = tp_validate,
@@ -354,6 +356,7 @@ static void aegean_ftrace_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops ftrace_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_FTRACE,
 	.name           = "FTRACE",
 	.validate       = ftrace_validate,
@@ -544,6 +547,7 @@ static void kp_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops kp_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_KPROBE,
 	.name           = "KPROBE",
 	.validate       = kp_validate,
@@ -725,6 +729,7 @@ static void perf_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops perf_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_PERF,
 	.name           = "PERF",
 	.validate       = perf_validate,
@@ -909,6 +914,7 @@ static void uprobe_dump(struct seq_file *m)
 }
 
 static const struct aegean_backend_ops uprobe_backend = {
+	.owner          = THIS_MODULE,
 	.type           = AEGEAN_HOOK_UPROBE,
 	.name           = "UPROBE",
 	.validate       = uprobe_validate,

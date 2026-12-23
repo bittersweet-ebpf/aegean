@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := \
+	core_async/ex_async.o \
+	state_ringbuf/ex_ringbuf.o \
+	net_dgram/ex_dgram.o \
+	net_stream/ex_stream.o \
+	trace_perf/ex_trace.o \
+	sec_cgroup/ex_sec.o
+
+ccflags-y := -I$(src)/../include -Wall -Wextra -Wno-unused-parameter
