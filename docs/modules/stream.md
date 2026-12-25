@@ -5,9 +5,11 @@
 `stream` 提供面向 **TCP 字节流（IPv4 与 IPv6）** 的无损 Peek、拆包等待、内核快速消费/回包、以及严格保序的 Pipelining 透传机制：
 
 - **连接挂载点**：通过 `inet_csk_accept()` 的 `kretprobe` 捕获监听目标端口上的**新建立连接**，接管其 `sk_data_ready`、`sk_prot`（`sendmsg`/`recvmsg`/`close`）和 `sk_socket->ops`（`poll`）。
+- **kernel TLS（kTLS）**：握手完成后套接字安装 TLS ULP 时，机制层重新挂钩 `sk_prot` / `sk_data_ready`。此后 `on_rx` 看到的是 kTLS 解密后的明文；`CONSUME_REPLY` 经 TLS `sendmsg` 回包，由内核重新加密。握手阶段仍按 TCP 字节流透传。
 - **无损 Peek 与保序机制**：
-  - `on_rx` 读取 `sk_receive_queue` 中未读有序字节但**不推进 `copied_seq`**；
-  - 返回 `CONSUME_REPLY` / `CONSUME_SILENT` 后，由高优先级 per-CPU worker（`WQ_HIGHPRI | WQ_PERCPU`）在 `lock_sock(sk)` 下通过 `tcp_read_sock()` 推进序列号并调用 `tcp_sendmsg_locked()` 回包，然后**立即继续 Peek 剩余已到达的 pipelined 请求**；
+  - 普通 TCP：`on_rx` 读取 `sk_receive_queue` 中未读有序字节但**不推进 `copied_seq`**；
+  - kTLS RX：worker 用 `MSG_PEEK` 读取解密后的应用字节，不把密文记录交给插件；
+  - 返回 `CONSUME_REPLY` / `CONSUME_SILENT` 后，由高优先级 per-CPU worker（`WQ_HIGHPRI | WQ_PERCPU`）消费请求并回包，然后**立即继续 Peek 剩余已到达的 pipelined 请求**；普通 TCP 在 `lock_sock(sk)` 下走 `tcp_read_sock()` / `tcp_sendmsg_locked()`，kTLS 走 TLS `recvmsg` / `sendmsg`；
   - 返回 `PASSTHROUGH` 时唤醒用户态 `poll`/`recvmsg`，并在用户态完成对应 `sendmsg()` 前保持对后续报文的透传控制，保证请求-响应严格按序；
   - 内核持有连接期间（无待处理透传），用户态 `poll` 会屏蔽 `EPOLLIN`/`EPOLLRDNORM`/`EPOLLPRI`，`recvmsg` 会等待或返回 `-EAGAIN`。
 - **当前不支持的范围**：
